@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"dfs-eval/internal/budget"
 	"dfs-eval/internal/manifest"
+	"dfs-eval/internal/preflight"
 	"dfs-eval/internal/report"
 	"dfs-eval/internal/runner"
 	"dfs-eval/internal/verdict"
@@ -274,5 +277,181 @@ func TestCLIReportCommand(t *testing.T) {
 	}
 	if rep.Groups[manifest.GroupB].SuccessCount != 1 || rep.Groups[manifest.GroupA].SuccessCount != 0 {
 		t.Fatalf("unexpected CLI report summary: %+v", rep.Groups)
+	}
+}
+
+type cliLivePreflightAdapter struct {
+	t *testing.T
+}
+
+func (a *cliLivePreflightAdapter) ProbeTools(_ context.Context, m manifest.Manifest) (preflight.ToolProbeResult, error) {
+	return preflight.ToolProbeResult{
+		EvidenceSource:        preflight.EvidenceLive,
+		HarborVersion:         m.Model.HarborVersion,
+		PiVersion:             m.Model.PiVersion,
+		DFSCLIVersion:         m.DFSSnapshot.CLIVersion,
+		DockerAvailable:       true,
+		PiNonInteractiveOK:    true,
+		PiSkillLoadingOK:      true,
+		StopHookGateBlockedOK: true,
+		GatewayEndpoint:       "http://127.0.0.1:0/nocost",
+		NoCostEndpoint:        true,
+		ProbeDigest:           "sha256:cli-tool-probe",
+	}, nil
+}
+
+func (a *cliLivePreflightAdapter) ProbeSandbox(_ context.Context, spec manifest.TrialSpec) (preflight.SandboxProbeResult, error) {
+	return preflight.SandboxProbeResult{
+		EvidenceSource:              preflight.EvidenceLive,
+		ContainerID:                 "cli-ctr-" + string(spec.Group),
+		SandboxDigest:               "sha256:cli-sbx-" + string(spec.Group),
+		Observation:                 runner.DefaultObservation(spec),
+		PiNonInteractiveSkillLoaded: spec.DFSEnabled,
+		DFSCLIAvailable:             spec.DFSEnabled,
+		GateBlockedHookVerified:     spec.DFSEnabled,
+		HarmlessMarkerEchoed:        true,
+	}, nil
+}
+
+func (a *cliLivePreflightAdapter) ProbeVerifier(_ context.Context, spec manifest.TrialSpec, good, bad preflight.CandidateBundle) (preflight.VerifierProbeResult, error) {
+	goodMat, err := preflight.MaterializeCandidate(good, a.t.TempDir())
+	if err != nil {
+		return preflight.VerifierProbeResult{}, err
+	}
+	badMat, err := preflight.MaterializeCandidate(bad, a.t.TempDir())
+	if err != nil {
+		return preflight.VerifierProbeResult{}, err
+	}
+	return preflight.VerifierProbeResult{
+		EvidenceSource:         preflight.EvidenceLive,
+		VerifierContainerID:    "cli-ctr-verifier",
+		VerifierSandboxDigest:  "sha256:cli-verifier-sbx",
+		GoodObservedDigest:     goodMat.ObservedDigest,
+		BadObservedDigest:      badMat.ObservedDigest,
+		UntrackedFilesVerified: goodMat.UntrackedCount > 0,
+		GoodEvidence: verdict.Evidence{
+			TrialKey: spec.TrialKey, TaskID: spec.TaskID, Group: spec.Group, Attempt: 1,
+			ExperimentDigest: spec.ExperimentDigest, BaselineSHA: spec.BaselineSHA, CandidateDigest: goodMat.ObservedDigest,
+			VerifierVersion: spec.Verifier.Version, VerifierDigest: spec.Verifier.Digest,
+			RequiredCases: append([]string(nil), spec.ExistingTests...), ExecutedCases: append([]string(nil), spec.ExistingTests...),
+			TotalExecuted: len(spec.ExistingTests), VerifierPassed: true, ConstraintsSatisfied: true, LogDigest: "sha256:cli-good-log",
+		},
+		BadEvidence: verdict.Evidence{
+			TrialKey: spec.TrialKey, TaskID: spec.TaskID, Group: spec.Group, Attempt: 1,
+			ExperimentDigest: spec.ExperimentDigest, BaselineSHA: spec.BaselineSHA, CandidateDigest: badMat.ObservedDigest,
+			VerifierVersion: spec.Verifier.Version, VerifierDigest: spec.Verifier.Digest,
+			RequiredCases: append([]string(nil), spec.ExistingTests...), ExecutedCases: append([]string(nil), spec.ExistingTests...),
+			TotalExecuted: len(spec.ExistingTests), VerifierPassed: false, ConstraintsSatisfied: true,
+			FailureSummary: "bad patch rejected", LogDigest: "sha256:cli-bad-log",
+		},
+	}, nil
+}
+
+func (a *cliLivePreflightAdapter) ProbeTimeout(_ context.Context, _ manifest.TrialSpec) (preflight.TimeoutProbeResult, error) {
+	return preflight.TimeoutProbeResult{
+		EvidenceSource:         preflight.EvidenceLive,
+		ContainerID:            "cli-ctr-timeout",
+		Outcome:                runner.OutcomeTimeout,
+		CleanupPerformed:       true,
+		CleanupUsedDetachedCtx: true,
+		ProbeDigest:            "sha256:cli-timeout-probe",
+	}, nil
+}
+
+func TestCLIPreflightCommand(t *testing.T) {
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "manifest.json")
+	payload := `{
+  "schema_version": "v1",
+  "mode": "sample",
+  "seed": 7,
+  "repeats": 1,
+  "model": {
+    "provider": "anthropic",
+    "model_id": "claude-sonnet-4-6",
+    "reasoning_effort": "high",
+    "pi_version": "1.10.0",
+    "harbor_version": "0.9.0"
+  },
+  "environment": {
+    "base_image_digest": "sha256:base",
+    "instructions_digest": "sha256:instr",
+    "tools": ["bash", "read", "edit"],
+    "permissions": ["workspace-write"]
+  },
+  "dfs_snapshot": {
+    "skills_version": "4.1.0",
+    "skills_digest": "sha256:e7ee1a4",
+    "cli_version": "4.2.3",
+    "cli_digest": "sha256:cli",
+    "hooks_digest": "sha256:hooks"
+  },
+  "budget": {
+    "timeout_seconds": 600,
+    "max_cost_nano_usd": 2000000000
+  },
+  "price_table": {
+    "version": "2026-12-16",
+    "currency": "USD",
+    "input_per_1m_nano_usd": 3000000000,
+    "output_per_1m_nano_usd": 15000000000,
+    "cache_read_per_1m_nano_usd": 300000000,
+    "cache_write_per_1m_nano_usd": 3750000000
+  },
+  "verifier": {
+    "version": "v1",
+    "digest": "sha256:v1"
+  },
+  "tasks": [
+    {
+      "id": "sample-1",
+      "source": "owned",
+      "category": "local_fix",
+      "baseline_sha": "deadbeef",
+      "prompt_digest": "sha256:p1",
+      "existing_tests": ["go test ."],
+      "hidden_verifier_hash": "sha256:h1",
+      "hard_constraints": ["no-network"],
+      "reference_fix_digest": "sha256:r1",
+      "c_entry": "dfs-debug"
+    }
+  ]
+}`
+	if err := os.WriteFile(manifestPath, []byte(payload), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	// Default offline CLI must fail closed (reject admission without live evidence) while emitting a structured report.
+	var stdout, stderr bytes.Buffer
+	err := run([]string{"preflight", manifestPath}, &stdout, &stderr)
+	if !errors.Is(err, preflight.ErrAdmissionRejected) {
+		t.Fatalf("expected ErrAdmissionRejected from default CLI preflight, got %v", err)
+	}
+	var failRep preflight.Report
+	if decErr := json.Unmarshal(stdout.Bytes(), &failRep); decErr != nil {
+		t.Fatalf("unmarshal fail-closed preflight report: %v (stdout=%s)", decErr, stdout.String())
+	}
+	if failRep.Admitted || failRep.EvidenceSource != preflight.EvidenceMissing {
+		t.Fatalf("expected admitted=false and evidence_source=missing, got %+v", failRep)
+	}
+
+	// With an injected live adapter (contract test seam), CLI preflight admits and binds environment digest.
+	var okOut, okErr bytes.Buffer
+	if err := runWithDeps([]string{"preflight", manifestPath}, &okOut, &okErr, cliDeps{
+		preflightAdapter: &cliLivePreflightAdapter{t: t},
+	}); err != nil {
+		t.Fatalf("preflight with live adapter failed: %v (stderr=%s)", err, okErr.String())
+	}
+	var okRep preflight.Report
+	if err := json.Unmarshal(okOut.Bytes(), &okRep); err != nil {
+		t.Fatalf("unmarshal live preflight report: %v", err)
+	}
+	if !okRep.Admitted || okRep.EvidenceSource != preflight.EvidenceLive || !strings.HasPrefix(okRep.EnvironmentDigest, "sha256:") {
+		t.Fatalf("unexpected admitted preflight report: %+v", okRep)
+	}
+
+	// Negative CLI usage: missing manifest arg.
+	if err := run([]string{"preflight"}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Fatalf("expected usage error for missing manifest arg")
 	}
 }
