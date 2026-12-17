@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"dfs-eval/internal/experiment"
 	"dfs-eval/internal/manifest"
 	"dfs-eval/internal/preflight"
 	"dfs-eval/internal/report"
@@ -19,6 +20,8 @@ import (
 type cliDeps struct {
 	preflightAdapter preflight.Adapter
 	newLiveAdapter   func(preflight.LiveConfig) (preflight.Adapter, io.Closer, error)
+	trialBackend     experiment.TrialBackend
+	keyIssuer        experiment.GatewayKeyIssuer
 }
 
 func defaultLiveAdapterFactory(cfg preflight.LiveConfig) (preflight.Adapter, io.Closer, error) {
@@ -37,12 +40,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 	return runWithDeps(args, stdout, stderr, cliDeps{
 		preflightAdapter: preflight.UnconfiguredAdapter{},
 		newLiveAdapter:   defaultLiveAdapterFactory,
+		trialBackend:     experiment.UnconfiguredBackend{},
 	})
 }
 
 func runWithDeps(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	if len(args) == 0 {
-		return errors.New("usage: dfs-eval <plan|preflight|report> ...")
+		return errors.New("usage: dfs-eval <plan|preflight|run|report> ...")
 	}
 	switch args[0] {
 	case "plan":
@@ -66,6 +70,8 @@ func runWithDeps(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 		return enc.Encode(trials)
 	case "preflight":
 		return runPreflightCLI(args[1:], stdout, stderr, deps)
+	case "run":
+		return runExperimentCLI(args[1:], stdout, stderr, deps)
 	case "report":
 		if len(args) != 2 {
 			return errors.New("usage: dfs-eval report <experiment-dir>")
@@ -154,4 +160,53 @@ func runPreflightCLI(args []string, stdout, stderr io.Writer, deps cliDeps) erro
 		}
 	}
 	return runErr
+}
+
+func runExperimentCLI(args []string, stdout, stderr io.Writer, deps cliDeps) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	preflightPath := fs.String("preflight", "", "path to admitted live M6 preflight report JSON")
+	outDir := fs.String("out", "", "experiment output directory")
+	maxInfraRetries := fs.Int("max-infra-retries", 0, "bounded retry limit for pre-declared retryable infra errors only")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 || strings.TrimSpace(*preflightPath) == "" || strings.TrimSpace(*outDir) == "" {
+		return errors.New("usage: dfs-eval run --preflight <preflight-report.json> --out <experiment-dir> [--max-infra-retries N] <manifest.json>")
+	}
+
+	mData, err := os.ReadFile(fs.Arg(0))
+	if err != nil {
+		return fmt.Errorf("read manifest: %w", err)
+	}
+	m, err := manifest.ParseManifest(mData)
+	if err != nil {
+		return err
+	}
+
+	pData, err := os.ReadFile(*preflightPath)
+	if err != nil {
+		return fmt.Errorf("read preflight report: %w", err)
+	}
+	var admission preflight.Report
+	if err := json.Unmarshal(pData, &admission); err != nil {
+		return fmt.Errorf("parse preflight report: %w", err)
+	}
+
+	backend := deps.trialBackend
+	if backend == nil {
+		backend = experiment.UnconfiguredBackend{}
+	}
+	summary, err := experiment.Run(context.Background(), m, admission, backend, experiment.Options{
+		OutDir:          strings.TrimSpace(*outDir),
+		MaxInfraRetries: *maxInfraRetries,
+		KeyIssuer:       deps.keyIssuer,
+	})
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(summary)
 }
