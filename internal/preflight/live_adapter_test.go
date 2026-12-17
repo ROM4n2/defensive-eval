@@ -621,3 +621,13 @@ func flagArgValue(args []string, flag string) string {
 	}
 	return ""
 }
+
+func TestBuildSandboxProbeScriptWritesValidTestsSection(t *testing.T) {
+	script := buildSandboxProbeShellScript("e30=")
+	if strings.Contains(script, "[run]\\ncommand") {
+		t.Fatalf("buildSandboxProbeShellScript must not write invalid [run] section in .dfs.toml")
+	}
+	if !strings.Contains(script, "[tests]\\ncommand") {
+		t.Fatalf("buildSandboxProbeShellScript must write [tests] section in .dfs.toml")
+	}
+}

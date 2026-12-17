@@ -242,8 +242,9 @@ run_cmd(["git", "add", "."], cwd=repo)
 run_cmd(["git", "commit", "-q", "-m", "baseline"], cwd=repo)
 
 if cfg["dfs_enabled"]:
-    if not (repo / ".dfs.toml").exists():
-        (repo / ".dfs.toml").write_text('[run]\ncommand = ["sh", "-c", ' + json.dumps(cfg["existing_test"]) + ']\n', encoding="utf-8")
+    existing_cmd = (cfg.get("existing_test") or "").strip()
+    if not (repo / ".dfs.toml").exists() and existing_cmd:
+        (repo / ".dfs.toml").write_text('[tests]\ncommand = ["sh", "-c", ' + json.dumps(existing_cmd + ' "$@"') + ', "_"]\n', encoding="utf-8")
         excl = repo / ".git" / "info" / "exclude"
         excl.parent.mkdir(parents=True, exist_ok=True)
         prev = excl.read_text(encoding="utf-8") if excl.exists() else ""

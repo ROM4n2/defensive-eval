@@ -632,3 +632,22 @@ func TestExperimentAuditRegressions(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildLiveAgentScriptWritesValidTestsSection(t *testing.T) {
+	script := buildLiveAgentScript("e30=")
+	if strings.Contains(script, "[run]\\ncommand") {
+		t.Fatalf("buildLiveAgentScript must not write legacy/invalid [run] section in .dfs.toml")
+	}
+	if !strings.Contains(script, "[tests]\\ncommand") {
+		t.Fatalf("buildLiveAgentScript must write [tests] section in .dfs.toml")
+	}
+	if !strings.Contains(script, `\"$@\"`) && !strings.Contains(script, `"$@"`) {
+		t.Fatalf("buildLiveAgentScript sh -c command must forward targeted path args via $@")
+	}
+	if !strings.Contains(script, `, "_"]`) {
+		t.Fatalf("buildLiveAgentScript sh -c command must pass _ as $0 placeholder")
+	}
+	if !strings.Contains(script, `.strip()`) {
+		t.Fatalf("buildLiveAgentScript must strip whitespace/newlines from existing_test before wrapping")
+	}
+}
