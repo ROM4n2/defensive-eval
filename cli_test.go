@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -453,5 +454,37 @@ func TestCLIPreflightCommand(t *testing.T) {
 	// Negative CLI usage: missing manifest arg.
 	if err := run([]string{"preflight"}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
 		t.Fatalf("expected usage error for missing manifest arg")
+	}
+
+	// Live flag with injected factory writes --out receipt and binds LiveConfig flags.
+	var capturedCfg preflight.LiveConfig
+	outReportPath := filepath.Join(dir, "out", "preflight-report.json")
+	var liveOut, liveErr bytes.Buffer
+	if err := runWithDeps([]string{
+		"preflight", "--live",
+		"--base-image", "dfs-eval-sandbox:pi-1.10.0",
+		"--dfs-cli-src", "/tmp/dfs-cli",
+		"--dfs-skills-dir", "/tmp/skills",
+		"--out", outReportPath,
+		manifestPath,
+	}, &liveOut, &liveErr, cliDeps{
+		preflightAdapter: preflight.UnconfiguredAdapter{},
+		newLiveAdapter: func(cfg preflight.LiveConfig) (preflight.Adapter, io.Closer, error) {
+			capturedCfg = cfg
+			return &cliLivePreflightAdapter{t: t}, nil, nil
+		},
+	}); err != nil {
+		t.Fatalf("preflight --live with injected factory failed: %v (stderr=%s)", err, liveErr.String())
+	}
+	if capturedCfg.BaseImage != "dfs-eval-sandbox:pi-1.10.0" || capturedCfg.DFSCLISrcDir != "/tmp/dfs-cli" || capturedCfg.DFSSkillsDir != "/tmp/skills" {
+		t.Fatalf("unexpected LiveConfig passed to factory: %+v", capturedCfg)
+	}
+	savedBytes, err := os.ReadFile(outReportPath)
+	if err != nil {
+		t.Fatalf("read saved --out preflight report: %v", err)
+	}
+	var savedRep preflight.Report
+	if err := json.Unmarshal(savedBytes, &savedRep); err != nil || !savedRep.Admitted {
+		t.Fatalf("unexpected saved preflight report: err=%v rep=%+v", err, savedRep)
 	}
 }
