@@ -296,7 +296,7 @@ run_cmd(["git", "config", "user.email", "preflight@example.invalid"], cwd=repo)
 run_cmd(["git", "config", "user.name", "Preflight"], cwd=repo)
 (repo / "value.txt").write_text("1\n", encoding="utf-8")
 if cfg["dfs_enabled"]:
-    (repo / ".dfs.toml").write_text('[run]\ncommand = ["python3", "-c", "print(1)"]\n', encoding="utf-8")
+    (repo / ".dfs.toml").write_text('[tests]\ncommand = ["python3", "-c", "print(1)"]\n', encoding="utf-8")
 run_cmd(["git", "add", "."], cwd=repo)
 run_cmd(["git", "commit", "-q", "-m", "baseline"], cwd=repo)
 
