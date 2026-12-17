@@ -233,8 +233,9 @@ type liveAgentResult struct {
 	PiStdoutTail    string   `json:"pi_stdout_tail"`
 	PiStderr        string   `json:"pi_stderr"`
 	DurationMS      int64    `json:"duration_ms"`
-	CandidateDigest string   `json:"candidate_digest"`
-	CandidateFiles  int      `json:"candidate_files"`
+	CandidateDigest     string   `json:"candidate_digest"`
+	CandidateFiles      int      `json:"candidate_files"`
+	DFSCLISourceVisible bool     `json:"dfs_cli_source_visible"`
 }
 
 type liveVerifierResult struct {
@@ -438,6 +439,7 @@ func (b *HarborLiveBackend) ExecuteTrial(ctx context.Context, spec manifest.Tria
 		SkillsLoaded:       loadedSkills,
 		EntrySkillInjected: entryInjected,
 		SkillsExecuted:     append([]string(nil), agentOut.SkillsExecuted...),
+		ForeignStateLeak:   agentOut.DFSCLISourceVisible,
 	}
 	if agentOut.DFSCLIAvailable && spec.DFSSnapshot != nil {
 		obs.DFSSkillsVersion = spec.DFSSnapshot.SkillsVersion

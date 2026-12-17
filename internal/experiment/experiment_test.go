@@ -650,4 +650,120 @@ func TestBuildLiveAgentScriptWritesValidTestsSection(t *testing.T) {
 	if !strings.Contains(script, `.strip()`) {
 		t.Fatalf("buildLiveAgentScript must strip whitespace/newlines from existing_test before wrapping")
 	}
+	for _, want := range []string{
+		"dfs-cli-daemon",
+		"dfs_cli_source_visible",
+		"as_node=True",
+		"chown_tree_node",
+		`"extra_groups"`,
+		"O_NOFOLLOW",
+		`["git", "status", "--porcelain", "--untracked-files=all"], cwd=repo, as_node=True`,
+		`["git", "diff", "--no-ext-diff", "--no-textconv"], cwd=repo, as_node=True`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("buildLiveAgentScript missing isolation guard %q", want)
+		}
+	}
+}
+
+func TestHarborLiveBackendPropagatesDFSCLISourceVisibleLeak(t *testing.T) {
+	m := formalTestManifest(t)
+	trials, err := manifest.Compile(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec manifest.TrialSpec
+	for _, tr := range trials {
+		if tr.Group == manifest.GroupB {
+			spec = tr
+			break
+		}
+	}
+
+	tasksDir := t.TempDir()
+	bundleDir := filepath.Join(tasksDir, spec.TaskID)
+	repoDir := filepath.Join(bundleDir, "baseline_repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "a.py"), []byte("X = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tbJSON, _ := json.Marshal(TaskBundle{
+		TaskID:          spec.TaskID,
+		RepoDir:         "baseline_repo",
+		Prompt:          "fix bug",
+		ExistingTestCmd: "pytest -q",
+		HiddenVerifySh:  "echo ok",
+	})
+	if err := os.WriteFile(filepath.Join(bundleDir, "task_bundle.json"), tbJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dfsSrc := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dfsSrc, "dfs_cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dfsSrc, "dfs_cli", "__init__.py"), []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skillsDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(skillsDir, "dfs-debug"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillsDir, "dfs-debug", "SKILL.md"), []byte("# ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := &fakeCmdRunner{fn: func(_ context.Context, name string, args ...string) (preflight.CommandResult, error) {
+		switch name {
+		case "docker":
+			return preflight.CommandResult{Stdout: "sha256:base-img\n"}, nil
+		case "harbor":
+			if len(args) > 0 && args[0] == "--version" {
+				return preflight.CommandResult{Stdout: "0.28.0\n"}, nil
+			}
+			var trialsDir string
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--trials-dir" {
+					trialsDir = args[i+1]
+				}
+			}
+			agDir := filepath.Join(trialsDir, "t1", "agent")
+			verDir := filepath.Join(trialsDir, "t1", "verifier")
+			_ = os.MkdirAll(agDir, 0o755)
+			_ = os.MkdirAll(verDir, 0o755)
+			agRaw, _ := json.Marshal(liveAgentResult{
+				ContainerID:         "c-trial-leak",
+				PiVersion:           "1.10.0",
+				DFSCLIAvailable:     true,
+				DFSCLIVersion:       "4.3.0",
+				DFSCLISourceVisible: true,
+			})
+			verRaw, _ := json.Marshal(liveVerifierResult{VerifierPassed: true})
+			_ = os.WriteFile(filepath.Join(agDir, "trial_agent_result.json"), agRaw, 0o600)
+			_ = os.WriteFile(filepath.Join(verDir, "verifier_result.json"), verRaw, 0o600)
+			return preflight.CommandResult{}, nil
+		}
+		return preflight.CommandResult{}, nil
+	}}
+
+	b := NewHarborLiveBackend(LiveBackendConfig{
+		BaseImage:    "dfs-eval-sandbox:pi-1.10.0",
+		GatewayHost:  "127.0.0.1",
+		TasksDir:     tasksDir,
+		DFSCLISrcDir: dfsSrc,
+		DFSSkillsDir: skillsDir,
+		CmdRunner:    fake,
+	})
+	execRes, err := b.ExecuteTrial(context.Background(), spec, 1, EphemeralKey{Secret: "sk-test"})
+	if err != nil {
+		t.Fatalf("ExecuteTrial failed: %v", err)
+	}
+	obs, err := execRes.Executor.Probe(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Probe failed: %v", err)
+	}
+	if !obs.ForeignStateLeak {
+		t.Fatalf("expected ForeignStateLeak=true when trial agent reports dfs_cli_source_visible=true")
+	}
 }

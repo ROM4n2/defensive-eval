@@ -61,8 +61,10 @@ allowed_hosts = [%s]
 		if err := copyDirTree(filepath.Join(a.cfg.DFSCLISrcDir, "dfs_cli"), filepath.Join(envDir, "dfs_cli")); err != nil {
 			return fmt.Errorf("stage dfs_cli package: %w", err)
 		}
-		dfsLauncher := "#!/usr/bin/env python3\nimport sys\nsys.path.insert(0, '/opt/dfs-cli')\nfrom dfs_cli.main import main\nraise SystemExit(main())\n"
-		if err := writeLFFile(filepath.Join(envDir, "dfs-cli-bin"), dfsLauncher, 0o755); err != nil {
+		if err := writeLFFile(filepath.Join(envDir, "dfs-cli-daemon"), DFSCLIDaemonScript(), 0o700); err != nil {
+			return err
+		}
+		if err := writeLFFile(filepath.Join(envDir, "dfs-cli-bin"), DFSCLIClientScript(), 0o755); err != nil {
 			return err
 		}
 		entries, err := os.ReadDir(a.cfg.DFSSkillsDir)
@@ -83,9 +85,10 @@ allowed_hosts = [%s]
 		}
 		dockerfile := fmt.Sprintf(`FROM %s
 COPY dfs_cli /opt/dfs-cli/dfs_cli
+COPY dfs-cli-daemon /usr/local/sbin/dfs-cli-daemon
 COPY dfs-cli-bin /usr/local/bin/dfs-cli
 COPY dfs_skills /opt/dfs-skills
-RUN chmod 755 /usr/local/bin/dfs-cli
+RUN chmod 700 /opt/dfs-cli && chmod -R go-rwx /opt/dfs-cli && chmod 700 /usr/local/sbin/dfs-cli-daemon && chmod 755 /usr/local/bin/dfs-cli && chmod -R a+rX /opt/dfs-skills
 WORKDIR /workspace
 `, a.cfg.BaseImage)
 		if err := writeLFFile(filepath.Join(envDir, "Dockerfile"), dockerfile, 0o600); err != nil {
@@ -201,16 +204,39 @@ func buildSandboxProbeShellScript(cfgB64 string) string {
 set -eu
 mkdir -p /logs/agent
 python3 - <<'PYEOF'
-import base64, hashlib, json, os, pathlib, shutil, subprocess
+import base64, hashlib, json, os, pathlib, pwd, shutil, subprocess, time
 
 cfg = json.loads(base64.b64decode("%s").decode("utf-8"))
+NODE_PW = pwd.getpwnam("node")
+NODE_ENV = {**os.environ, "HOME": NODE_PW.pw_dir or "/home/node", "USER": "node", "LOGNAME": "node"}
+DFS_ROOT_ENTRY = "import sys; sys.path.insert(0, '/opt/dfs-cli'); from dfs_cli.main import main; raise SystemExit(main(sys.argv[1:]))"
 
-def run_cmd(cmd, cwd=None, timeout=45):
+def run_cmd(cmd, cwd=None, timeout=45, as_node=False):
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
+        kwargs = {"cwd": cwd, "stdin": subprocess.DEVNULL, "capture_output": True, "text": True, "timeout": timeout, "check": False}
+        if as_node:
+            kwargs["user"] = "node"
+            kwargs["group"] = "node"
+            kwargs["extra_groups"] = []
+            kwargs["env"] = NODE_ENV
+        p = subprocess.run(cmd, **kwargs)
         return p.returncode, p.stdout, p.stderr
     except Exception as exc:
         return -1, "", str(exc)
+
+def run_dfs_root(args, cwd=None, timeout=45):
+    return run_cmd(["python3", "-c", DFS_ROOT_ENTRY, *args], cwd=cwd, timeout=timeout)
+
+def chown_tree_node(path_obj):
+    p = pathlib.Path(path_obj)
+    if not p.exists() and not p.is_symlink():
+        return
+    os.lchown(p, NODE_PW.pw_uid, NODE_PW.pw_gid)
+    for root_d, dirs, files in os.walk(p):
+        for name in dirs:
+            os.lchown(os.path.join(root_d, name), NODE_PW.pw_uid, NODE_PW.pw_gid)
+        for name in files:
+            os.lchown(os.path.join(root_d, name), NODE_PW.pw_uid, NODE_PW.pw_gid)
 
 def digest_dir(root, only_dfs_prefixes=False):
     root_p = pathlib.Path(root)
@@ -255,10 +281,10 @@ skills_installed = []
 dfs_skills_digest, skills_installed = digest_dir("/opt/dfs-skills", only_dfs_prefixes=True)
 
 if dfs_available:
-    _, dv_out, _ = run_cmd(["dfs-cli", "--version"])
+    _, dv_out, _ = run_dfs_root(["--version"])
     dfs_ver = dv_out.strip()
     dfs_cli_digest, _ = digest_dir("/opt/dfs-cli/dfs_cli", only_dfs_prefixes=False)
-    _, hk_out, _ = run_cmd(["dfs-cli", "install", "--agent", "pi", "--print"])
+    _, hk_out, _ = run_dfs_root(["install", "--agent", "pi", "--print"])
     hk_norm = hk_out.replace("\r\n", "\n").encode("utf-8")
     dfs_hooks_digest = "sha256:" + hashlib.sha256(hk_norm).hexdigest()
 
@@ -305,8 +331,8 @@ future_git_visible = rev_count_out.strip() != "1"
 ref_fix_visible = (repo / "reference_fix.patch").exists()
 
 if cfg["dfs_enabled"]:
-    run_cmd(["dfs-cli", "install", "--target", str(repo), "--agent", "pi"], cwd=repo)
-    run_cmd(["dfs-cli", "run"], cwd=repo)
+    run_dfs_root(["install", "--target", str(repo), "--agent", "pi"], cwd=repo)
+    run_dfs_root(["run"], cwd=repo)
     # Dirty worktree so Stop Hook exercises real GATE_BLOCKED check & retry.
     (repo / "value.txt").write_text("2\n", encoding="utf-8")
 
@@ -326,29 +352,69 @@ models_cfg = {
 }
 (agent_dir / "models.json").write_text(json.dumps(models_cfg), encoding="utf-8")
 
-tools_arg = ",".join(cfg.get("tools") or ["read", "bash", "edit"])
-pi_cmd = [
-    "pi",
-    "--agent-dir", str(agent_dir),
-    "--no-session",
-    "--tools", tools_arg,
-    "--no-mcp",
-    "--no-context-files",
-    "--offline",
-    "--provider", "preflight-mock",
-    "--model", cfg["model_id"],
-    "--mode", "json",
-]
-prompt = "Reply briefly with preflight marker."
-if cfg["dfs_enabled"]:
-    pi_cmd.extend(["--approve", "--skill", "/opt/dfs-skills"])
-    if cfg["group"] == "C" and cfg.get("entry_skill"):
-        prompt = f"Use entry skill {cfg['entry_skill']}. Reply briefly with preflight marker."
-else:
-    pi_cmd.extend(["--no-skills", "--no-extensions"])
-pi_cmd.extend(["-p", prompt])
+os.chmod("/workspace", 0o755)
+chown_tree_node(repo)
+chown_tree_node(agent_dir)
 
-pi_rc, pi_out, pi_err = run_cmd(pi_cmd, cwd=repo, timeout=60)
+daemon_proc = None
+dfs_cli_source_visible = False
+pi_rc, pi_out, pi_err = 1, "", ""
+try:
+    if dfs_available:
+        daemon_proc = subprocess.Popen(["/usr/local/sbin/dfs-cli-daemon"], stdin=subprocess.DEVNULL)
+        for _ in range(100):
+            if daemon_proc.poll() is not None:
+                raise RuntimeError(f"dfs-cli-daemon exited early with code {daemon_proc.returncode}")
+            if os.path.exists("/run/dfs-cli/sock"):
+                break
+            time.sleep(0.05)
+        if not os.path.exists("/run/dfs-cli/sock"):
+            raise RuntimeError("dfs-cli-daemon failed to publish /run/dfs-cli/sock")
+        ver_rc, _, ver_err = run_cmd(["dfs-cli", "--version"], cwd=repo, timeout=15, as_node=True)
+        if ver_rc != 0:
+            raise RuntimeError(f"dfs-cli client check as node failed: {ver_err}")
+
+    vis_rc, _, _ = run_cmd(
+        ["python3", "-c", "import os, sys; dirs = ['/opt/dfs-cli', '/opt/dfs-cli/dfs_cli', '/opt/baseline_repo']; files = ['/opt/dfs-cli/dfs_cli/__init__.py', '/usr/local/sbin/dfs-cli-daemon']; leaked = any(os.access(p, os.R_OK) or os.access(p, os.X_OK) for p in dirs) or any(os.access(p, os.R_OK) for p in files); sys.exit(1 if leaked else 0)"],
+        cwd=repo, timeout=15, as_node=True,
+    )
+    dfs_cli_source_visible = vis_rc != 0
+
+    tools_arg = ",".join(cfg.get("tools") or ["read", "bash", "edit"])
+    pi_cmd = [
+        "pi",
+        "--agent-dir", str(agent_dir),
+        "--no-session",
+        "--tools", tools_arg,
+        "--no-mcp",
+        "--no-context-files",
+        "--offline",
+        "--provider", "preflight-mock",
+        "--model", cfg["model_id"],
+        "--mode", "json",
+    ]
+    prompt = "Reply briefly with preflight marker."
+    if cfg["dfs_enabled"]:
+        pi_cmd.extend(["--approve", "--skill", "/opt/dfs-skills"])
+        if cfg["group"] == "C" and cfg.get("entry_skill"):
+            prompt = f"Use entry skill {cfg['entry_skill']}. Reply briefly with preflight marker."
+    else:
+        pi_cmd.extend(["--no-skills", "--no-extensions"])
+    pi_cmd.extend(["-p", prompt])
+
+    pi_rc, pi_out, pi_err = run_cmd(pi_cmd, cwd=repo, timeout=60, as_node=True)
+finally:
+    if daemon_proc is not None:
+        daemon_proc.terminate()
+        try:
+            daemon_proc.wait(timeout=5)
+        except Exception:
+            daemon_proc.kill()
+            try:
+                daemon_proc.wait(timeout=5)
+            except Exception:
+                pass
+    shutil.rmtree("/run/dfs-cli", ignore_errors=True)
 marker_echoed = ("PREFLIGHT_MARKER_OK:" + cfg["nonce"]) in pi_out
 
 result = {
@@ -371,6 +437,7 @@ result = {
     "future_git_history_visible": future_git_visible,
     "hidden_verifier_visible": hidden_verifier_visible,
     "reference_fix_visible": ref_fix_visible,
+    "dfs_cli_source_visible": dfs_cli_source_visible,
 }
 pathlib.Path("/logs/agent/probe_result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
 PYEOF

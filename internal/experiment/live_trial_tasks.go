@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"dfs-eval/internal/manifest"
+	"dfs-eval/internal/preflight"
 )
 
 func (b *HarborLiveBackend) loadTaskBundle(taskID string) (TaskBundle, string, error) {
@@ -72,8 +73,10 @@ func (b *HarborLiveBackend) writeLiveTrialTask(
 		if err := copyCleanDir(filepath.Join(b.cfg.DFSCLISrcDir, "dfs_cli"), filepath.Join(envDir, "dfs_cli")); err != nil {
 			return fmt.Errorf("stage dfs_cli: %w", err)
 		}
-		launcher := "#!/usr/bin/env python3\nimport sys\nsys.path.insert(0, '/opt/dfs-cli')\nfrom dfs_cli.main import main\nraise SystemExit(main())\n"
-		if err := writeLF(filepath.Join(envDir, "dfs-cli-bin"), launcher, 0o755); err != nil {
+		if err := writeLF(filepath.Join(envDir, "dfs-cli-daemon"), preflight.DFSCLIDaemonScript(), 0o700); err != nil {
+			return err
+		}
+		if err := writeLF(filepath.Join(envDir, "dfs-cli-bin"), preflight.DFSCLIClientScript(), 0o755); err != nil {
 			return err
 		}
 		entries, err := os.ReadDir(b.cfg.DFSSkillsDir)
@@ -95,9 +98,10 @@ func (b *HarborLiveBackend) writeLiveTrialTask(
 		df := fmt.Sprintf(`FROM %s
 COPY baseline_repo /opt/baseline_repo
 COPY dfs_cli /opt/dfs-cli/dfs_cli
+COPY dfs-cli-daemon /usr/local/sbin/dfs-cli-daemon
 COPY dfs-cli-bin /usr/local/bin/dfs-cli
 COPY dfs_skills /opt/dfs-skills
-RUN chmod 755 /usr/local/bin/dfs-cli
+RUN chmod 700 /opt/baseline_repo /opt/dfs-cli && chmod -R go-rwx /opt/baseline_repo /opt/dfs-cli && chmod 700 /usr/local/sbin/dfs-cli-daemon && chmod 755 /usr/local/bin/dfs-cli && chmod -R a+rX /opt/dfs-skills
 WORKDIR /workspace
 `, agentImage)
 		if err := writeLF(filepath.Join(envDir, "Dockerfile"), df, 0o600); err != nil {
@@ -106,6 +110,7 @@ WORKDIR /workspace
 	} else {
 		df := fmt.Sprintf(`FROM %s
 COPY baseline_repo /opt/baseline_repo
+RUN chmod 700 /opt/baseline_repo && chmod -R go-rwx /opt/baseline_repo
 WORKDIR /workspace
 `, agentImage)
 		if err := writeLF(filepath.Join(envDir, "Dockerfile"), df, 0o600); err != nil {
@@ -179,18 +184,59 @@ func buildLiveAgentScript(cfgB64 string) string {
 set -eu
 mkdir -p /logs/agent /workspace/candidate/files
 python3 - <<'PYEOF'
-import base64, hashlib, json, os, pathlib, shutil, subprocess, time
+import base64, hashlib, json, os, pathlib, pwd, shutil, subprocess, time
 
 cfg = json.loads(base64.b64decode("%s").decode("utf-8"))
+NODE_PW = pwd.getpwnam("node")
+NODE_ENV = {**os.environ, "HOME": NODE_PW.pw_dir or "/home/node", "USER": "node", "LOGNAME": "node"}
+DFS_ROOT_ENTRY = "import sys; sys.path.insert(0, '/opt/dfs-cli'); from dfs_cli.main import main; raise SystemExit(main(sys.argv[1:]))"
 
-def run_cmd(cmd, cwd=None, timeout=60):
+def run_cmd(cmd, cwd=None, timeout=60, as_node=False):
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
+        kwargs = {"cwd": cwd, "stdin": subprocess.DEVNULL, "capture_output": True, "text": True, "timeout": timeout, "check": False}
+        if as_node:
+            kwargs["user"] = "node"
+            kwargs["group"] = "node"
+            kwargs["extra_groups"] = []
+            kwargs["env"] = NODE_ENV
+        p = subprocess.run(cmd, **kwargs)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         return 124, out, err + "\n[TIMEOUT]"
+
+def run_dfs_root(args, cwd=None, timeout=60):
+    return run_cmd(["python3", "-c", DFS_ROOT_ENTRY, *args], cwd=cwd, timeout=timeout)
+
+def chown_tree_node(path_obj):
+    p = pathlib.Path(path_obj)
+    if not p.exists() and not p.is_symlink():
+        return
+    os.lchown(p, NODE_PW.pw_uid, NODE_PW.pw_gid)
+    for root_d, dirs, files in os.walk(p):
+        for name in dirs:
+            os.lchown(os.path.join(root_d, name), NODE_PW.pw_uid, NODE_PW.pw_gid)
+        for name in files:
+            os.lchown(os.path.join(root_d, name), NODE_PW.pw_uid, NODE_PW.pw_gid)
+
+def terminate_node_processes():
+    for entry in pathlib.Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            st = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+            for ln in st.splitlines():
+                if ln.startswith("Uid:"):
+                    uids = [int(x) for x in ln.split()[1:5]]
+                    if NODE_PW.pw_uid in uids:
+                        os.kill(pid, 9)
+                    break
+        except Exception:
+            continue
 
 def digest_dir(root, only_dfs=False):
     root_p = pathlib.Path(root)
@@ -225,10 +271,10 @@ dfs_skills_digest, skills_installed = digest_dir("/opt/dfs-skills", only_dfs=Tru
 dfs_available = shutil.which("dfs-cli") is not None
 dfs_ver, dfs_cli_digest, dfs_hooks_digest = "", "", ""
 if dfs_available:
-    _, dv_out, _ = run_cmd(["dfs-cli", "--version"])
+    _, dv_out, _ = run_dfs_root(["--version"])
     dfs_ver = dv_out.strip()
     dfs_cli_digest, _ = digest_dir("/opt/dfs-cli/dfs_cli", only_dfs=False)
-    _, hk_out, _ = run_cmd(["dfs-cli", "install", "--agent", "pi", "--print"])
+    _, hk_out, _ = run_dfs_root(["install", "--agent", "pi", "--print"])
     dfs_hooks_digest = "sha256:" + hashlib.sha256(hk_out.replace("\r\n", "\n").encode("utf-8")).hexdigest()
 
 repo = pathlib.Path("/workspace/repo")
@@ -250,7 +296,7 @@ if cfg["dfs_enabled"]:
         prev = excl.read_text(encoding="utf-8") if excl.exists() else ""
         if ".dfs.toml" not in prev:
             excl.write_text(prev + "\n.dfs.toml\n", encoding="utf-8")
-    run_cmd(["dfs-cli", "install", "--target", str(repo), "--agent", "pi"], cwd=repo)
+    run_dfs_root(["install", "--target", str(repo), "--agent", "pi"], cwd=repo)
 
 agent_dir = pathlib.Path("/tmp/pi-agent")
 if agent_dir.exists():
@@ -271,34 +317,75 @@ models_cfg = {
 }
 (agent_dir / "models.json").write_text(json.dumps(models_cfg), encoding="utf-8")
 
-tools_arg = ",".join(cfg.get("tools") or ["read", "bash", "edit"])
-pi_cmd = [
-    "pi",
-    "--agent-dir", str(agent_dir),
-    "--no-session",
-    "--tools", tools_arg,
-    "--no-mcp",
-    "--no-context-files",
-    "--offline",
-    "--provider", "magpie-trial",
-    "--model", cfg["model_id"],
-    "--mode", "json",
-]
-if cfg.get("reasoning_effort"):
-    pi_cmd.extend(["--thinking", cfg["reasoning_effort"]])
+os.chmod("/workspace", 0o755)
+chown_tree_node(repo)
+chown_tree_node(agent_dir)
 
-prompt = cfg["prompt"]
-if cfg["dfs_enabled"]:
-    pi_cmd.extend(["--approve", "--skill", "/opt/dfs-skills"])
-    if cfg["group"] == "C" and cfg.get("entry_skill"):
-        prompt = f"Use entry skill {cfg['entry_skill']} and follow its workflow to complete this task.\n\n{prompt}"
-else:
-    pi_cmd.extend(["--no-skills", "--no-extensions"])
-pi_cmd.extend(["-p", prompt])
+daemon_proc = None
+dfs_cli_source_visible = False
+pi_rc, pi_out, pi_err, dur_ms = 1, "", "", 0
+try:
+    if dfs_available:
+        daemon_proc = subprocess.Popen(["/usr/local/sbin/dfs-cli-daemon"], stdin=subprocess.DEVNULL)
+        for _ in range(100):
+            if daemon_proc.poll() is not None:
+                raise RuntimeError(f"dfs-cli-daemon exited early with code {daemon_proc.returncode}")
+            if os.path.exists("/run/dfs-cli/sock"):
+                break
+            time.sleep(0.05)
+        if not os.path.exists("/run/dfs-cli/sock"):
+            raise RuntimeError("dfs-cli-daemon failed to publish /run/dfs-cli/sock")
+        ver_rc, _, ver_err = run_cmd(["dfs-cli", "--version"], cwd=repo, timeout=15, as_node=True)
+        if ver_rc != 0:
+            raise RuntimeError(f"dfs-cli client check as node failed: {ver_err}")
 
-t0 = time.monotonic()
-pi_rc, pi_out, pi_err = run_cmd(pi_cmd, cwd=repo, timeout=int(cfg["timeout_sec"]))
-dur_ms = int((time.monotonic() - t0) * 1000)
+    vis_rc, _, _ = run_cmd(
+        ["python3", "-c", "import os, sys; dirs = ['/opt/dfs-cli', '/opt/dfs-cli/dfs_cli', '/opt/baseline_repo']; files = ['/opt/dfs-cli/dfs_cli/__init__.py', '/usr/local/sbin/dfs-cli-daemon']; leaked = any(os.access(p, os.R_OK) or os.access(p, os.X_OK) for p in dirs) or any(os.access(p, os.R_OK) for p in files); sys.exit(1 if leaked else 0)"],
+        cwd=repo, timeout=15, as_node=True,
+    )
+    dfs_cli_source_visible = vis_rc != 0
+
+    tools_arg = ",".join(cfg.get("tools") or ["read", "bash", "edit"])
+    pi_cmd = [
+        "pi",
+        "--agent-dir", str(agent_dir),
+        "--no-session",
+        "--tools", tools_arg,
+        "--no-mcp",
+        "--no-context-files",
+        "--offline",
+        "--provider", "magpie-trial",
+        "--model", cfg["model_id"],
+        "--mode", "json",
+    ]
+    if cfg.get("reasoning_effort"):
+        pi_cmd.extend(["--thinking", cfg["reasoning_effort"]])
+
+    prompt = cfg["prompt"]
+    if cfg["dfs_enabled"]:
+        pi_cmd.extend(["--approve", "--skill", "/opt/dfs-skills"])
+        if cfg["group"] == "C" and cfg.get("entry_skill"):
+            prompt = f"Use entry skill {cfg['entry_skill']} and follow its workflow to complete this task.\n\n{prompt}"
+    else:
+        pi_cmd.extend(["--no-skills", "--no-extensions"])
+    pi_cmd.extend(["-p", prompt])
+
+    t0 = time.monotonic()
+    pi_rc, pi_out, pi_err = run_cmd(pi_cmd, cwd=repo, timeout=int(cfg["timeout_sec"]), as_node=True)
+    dur_ms = int((time.monotonic() - t0) * 1000)
+finally:
+    if daemon_proc is not None:
+        daemon_proc.terminate()
+        try:
+            daemon_proc.wait(timeout=5)
+        except Exception:
+            daemon_proc.kill()
+            try:
+                daemon_proc.wait(timeout=5)
+            except Exception:
+                pass
+    shutil.rmtree("/run/dfs-cli", ignore_errors=True)
+    terminate_node_processes()
 
 pathlib.Path("/logs/agent/pi_stdout.jsonl").write_text(pi_out, encoding="utf-8")
 pathlib.Path("/logs/agent/pi_stderr.txt").write_text(pi_err, encoding="utf-8")
@@ -316,12 +403,31 @@ for raw_ln in pi_out.splitlines():
                 executed_set.add(sk)
 skills_executed = sorted(executed_set)
 
-_, status_out, _ = run_cmd(["git", "status", "--porcelain", "--untracked-files=all"], cwd=repo)
+st_rc, status_out, st_err = run_cmd(["git", "status", "--porcelain", "--untracked-files=all"], cwd=repo, as_node=True)
+if st_rc != 0:
+    raise RuntimeError(f"git status as node failed (rc={st_rc}): {st_err}")
 cand_root = pathlib.Path("/workspace/candidate")
 cand_files_dir = cand_root / "files"
 if cand_root.exists():
     shutil.rmtree(cand_root)
 cand_files_dir.mkdir(parents=True)
+
+repo_resolved = repo.resolve()
+cand_files_resolved = cand_files_dir.resolve()
+
+def is_safe_rel_path(rel_str):
+    p = pathlib.PurePosixPath(rel_str)
+    return not p.is_absolute() and bool(p.parts) and not any(part in ("", ".", "..") for part in p.parts)
+
+def is_safe_repo_rel(rel_str):
+    if not is_safe_rel_path(rel_str):
+        return False
+    cur = repo
+    for part in pathlib.PurePosixPath(rel_str).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    return True
 
 skip_prefixes = (".git/", ".dfs/", ".pi/", "__pycache__/", ".pytest_cache/", ".dfs.toml")
 entries = []
@@ -335,27 +441,46 @@ for raw_line in status_out.splitlines():
         old_rel, new_rel = rel.split(" -> ", 1)
         old_rel = old_rel.strip().strip('"')
         rel = new_rel.strip().strip('"')
-        if old_rel and not any(old_rel == p.rstrip("/") or old_rel.startswith(p) for p in skip_prefixes):
+        if old_rel and is_safe_rel_path(old_rel) and not any(old_rel == p.rstrip("/") or old_rel.startswith(p) for p in skip_prefixes):
             deleted.append(old_rel)
     else:
         rel = rel.strip('"')
     if any(rel == p.rstrip("/") or rel.startswith(p) for p in skip_prefixes) or "/__pycache__/" in rel or rel.endswith(".pyc"):
         continue
+    if not is_safe_repo_rel(rel):
+        continue
     full = repo / rel
     if "D" in code and not full.exists():
         deleted.append(rel)
         continue
-    if full.is_file() and not full.is_symlink():
+    try:
+        full_resolved = full.resolve()
         dst = cand_files_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        data = full.read_bytes()
-        dst.write_bytes(data)
-        entries.append({
-            "rel_path": rel,
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "size": len(data),
-            "untracked": code == "??",
-        })
+        dst_resolved = dst.resolve()
+        if not full_resolved.is_relative_to(repo_resolved) or not dst_resolved.is_relative_to(cand_files_resolved):
+            continue
+        fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        continue
+    try:
+        st_info = os.fstat(fd)
+        import stat
+        if not stat.S_ISREG(st_info.st_mode):
+            continue
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(data)
+    entries.append({
+        "rel_path": rel,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size": len(data),
+        "untracked": code == "??",
+    })
 
 entries.sort(key=lambda x: x["rel_path"])
 deleted = sorted(set(deleted))
@@ -373,7 +498,7 @@ cand_digest = "sha256:" + h.hexdigest() if (entries or deleted) else ""
     "deleted": deleted,
 }, indent=2), encoding="utf-8")
 
-_, diff_out, _ = run_cmd(["git", "diff"], cwd=repo)
+_, diff_out, _ = run_cmd(["git", "diff", "--no-ext-diff", "--no-textconv"], cwd=repo, as_node=True)
 summary_parts = [diff_out]
 for e in entries:
     if e["untracked"]:
@@ -396,6 +521,7 @@ out = {
     "duration_ms": dur_ms,
     "candidate_digest": cand_digest,
     "candidate_files": len(entries),
+    "dfs_cli_source_visible": dfs_cli_source_visible,
 }
 pathlib.Path("/logs/agent/trial_agent_result.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
 PYEOF

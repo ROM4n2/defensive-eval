@@ -592,6 +592,9 @@ func collectIsolationViolations(res SandboxProbeResult) []string {
 	if res.ReferenceFixVisible {
 		reasons = append(reasons, "reference fix visible")
 	}
+	if res.DFSCLISourceVisible {
+		reasons = append(reasons, "dfs-cli source visible to agent user")
+	}
 	return reasons
 }
 
