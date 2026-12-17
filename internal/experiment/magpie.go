@@ -64,9 +64,13 @@ func (m *MagpieKeyIssuer) Issue(ctx context.Context, req KeyRequest) (EphemeralK
 		return EphemeralKey{}, fmt.Errorf("max_cost_nano_usd must be > 0, got %d", req.MaxCostNanoUSD)
 	}
 
+	ttlMin := (req.TTLSeconds + 59) / 60
+	if ttlMin < 1 {
+		ttlMin = 1
+	}
 	args := []string{
 		"gateway-key", "issue",
-		"--ttl", fmt.Sprintf("%ds", req.TTLSeconds),
+		"--ttl", fmt.Sprintf("%dm", ttlMin),
 		"--models", strings.TrimSpace(req.ModelID),
 		"--cost", formatNanoUSDDecimal(req.MaxCostNanoUSD),
 	}
@@ -87,6 +91,7 @@ func (m *MagpieKeyIssuer) Issue(ctx context.Context, req KeyRequest) (EphemeralK
 		APIKey    string `json:"api_key"`
 		Secret    string `json:"secret"`
 		Token     string `json:"token"`
+		Expires   string `json:"expires"`
 		ExpiresAt string `json:"expires_at"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &parsed); err != nil {
@@ -101,8 +106,17 @@ func (m *MagpieKeyIssuer) Issue(ctx context.Context, req KeyRequest) (EphemeralK
 		KeyID:     keyID,
 		Secret:    secret,
 		ModelID:   req.ModelID,
-		ExpiresAt: parsed.ExpiresAt,
+		ExpiresAt: firstNonEmpty(parsed.ExpiresAt, parsed.Expires),
 	}, nil
+}
+
+// Revoke removes a short-lived Magpie gateway key cleanly after trial completion.
+func (m *MagpieKeyIssuer) Revoke(ctx context.Context, keyID string) error {
+	if m == nil || m.runner == nil || strings.TrimSpace(keyID) == "" {
+		return nil
+	}
+	_, err := m.runner.Run(ctx, "", nil, m.bin, "gateway-key", "remove", strings.TrimSpace(keyID))
+	return err
 }
 
 // formatNanoUSDDecimal formats fixed-precision nano-USD into an exact decimal USD string without float drift.

@@ -57,6 +57,7 @@ type TrialExecution struct {
 	UsageEvents       []budget.UsageEvent
 	Evidence          verdict.Evidence
 	CandidateSummary  string
+	DurationMS        int64
 	RetryableInfraErr bool
 }
 
@@ -339,6 +340,9 @@ func Run(ctx context.Context, m manifest.Manifest, admission preflight.Report, b
 						Attempt:        attempt,
 					}
 					rec, _ = r.Run(ctx, spec)
+					if execOut.DurationMS > 0 {
+						rec.DurationMS = execOut.DurationMS
+					}
 				}
 				var setErr error
 				set, setErr = budget.Settle(spec, execOut.UsageEvents)

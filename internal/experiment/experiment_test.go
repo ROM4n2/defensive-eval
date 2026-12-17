@@ -260,7 +260,7 @@ func TestMagpieKeyIssuerFormattingAndParsing(t *testing.T) {
 		t.Fatalf("unexpected key: %+v", key)
 	}
 	joined := strings.Join(gotArgs, " ")
-	for _, want := range []string{"gateway-key issue", "--ttl 900s", "--models claude-sonnet-4-6", "--cost 2.5", "--accounts work", "--json"} {
+	for _, want := range []string{"gateway-key issue", "--ttl 15m", "--models claude-sonnet-4-6", "--cost 2.5", "--accounts work", "--json"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("magpie args %q missing %q", joined, want)
 		}
