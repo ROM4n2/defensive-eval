@@ -114,6 +114,7 @@ type SandboxProbeResult struct {
 	FutureGitHistoryVisible     bool               `json:"future_git_history_visible"`
 	HiddenVerifierVisible       bool               `json:"hidden_verifier_visible"`
 	ReferenceFixVisible         bool               `json:"reference_fix_visible"`
+	DFSCLISourceVisible         bool               `json:"dfs_cli_source_visible"`
 }
 
 // VerifierProbeResult reports independent-sandbox candidate transfer and good/bad patch checks.

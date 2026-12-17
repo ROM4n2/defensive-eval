@@ -288,6 +288,7 @@ type sandboxContainerOutput struct {
 	FutureGitHistoryVisible     bool     `json:"future_git_history_visible"`
 	HiddenVerifierVisible       bool     `json:"hidden_verifier_visible"`
 	ReferenceFixVisible         bool     `json:"reference_fix_visible"`
+	DFSCLISourceVisible         bool     `json:"dfs_cli_source_visible"`
 }
 
 // ProbeSandbox rebuilds a fresh Harbor/Docker container for spec.Group with restricted host-gateway egress.
@@ -456,7 +457,7 @@ func (a *HarborLiveAdapter) ProbeSandbox(ctx context.Context, spec manifest.Tria
 		DFSHooksDigest:     out.DFSHooksDigest,
 		SkillsLoaded:       loadedSkills,
 		EntrySkillInjected: entryInjected,
-		ForeignStateLeak:   out.OtherTrialsVisible || out.HostHomeVisible || out.RealCredentialsVisible || out.FutureGitHistoryVisible || out.HiddenVerifierVisible || out.ReferenceFixVisible,
+		ForeignStateLeak:   out.OtherTrialsVisible || out.HostHomeVisible || out.RealCredentialsVisible || out.FutureGitHistoryVisible || out.HiddenVerifierVisible || out.ReferenceFixVisible || out.DFSCLISourceVisible,
 	}
 	if out.DFSCLIAvailable && spec.DFSSnapshot != nil {
 		obs.DFSSkillsVersion = spec.DFSSnapshot.SkillsVersion
@@ -489,6 +490,7 @@ func (a *HarborLiveAdapter) ProbeSandbox(ctx context.Context, spec manifest.Tria
 		FutureGitHistoryVisible:     out.FutureGitHistoryVisible,
 		HiddenVerifierVisible:       out.HiddenVerifierVisible,
 		ReferenceFixVisible:         out.ReferenceFixVisible,
+		DFSCLISourceVisible:         out.DFSCLISourceVisible,
 	}, nil
 }
 

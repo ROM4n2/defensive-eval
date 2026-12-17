@@ -630,4 +630,105 @@ func TestBuildSandboxProbeScriptWritesValidTestsSection(t *testing.T) {
 	if !strings.Contains(script, "[tests]\\ncommand") {
 		t.Fatalf("buildSandboxProbeShellScript must write [tests] section in .dfs.toml")
 	}
+	for _, want := range []string{"dfs-cli-daemon", "dfs_cli_source_visible", "as_node=True", "chown_tree_node"} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("buildSandboxProbeShellScript missing isolation guard %q", want)
+		}
+	}
+}
+
+func TestDFSCLIIsolationScriptsAndLeakPropagation(t *testing.T) {
+	daemon := DFSCLIDaemonScript()
+	client := DFSCLIClientScript()
+	for _, want := range []string{"PR_SET_DUMPABLE", "os.setuid(NODE_UID)", "os.setgid(NODE_GID)", "os.setgroups([])", "/run/dfs-cli/sock"} {
+		if !strings.Contains(daemon, want) {
+			t.Fatalf("DFSCLIDaemonScript missing %q", want)
+		}
+	}
+	if strings.Contains(client, "/opt/dfs-cli") {
+		t.Fatalf("DFSCLIClientScript must not reference /opt/dfs-cli directly")
+	}
+	if !strings.Contains(client, "/run/dfs-cli/sock") {
+		t.Fatalf("DFSCLIClientScript must talk to /run/dfs-cli/sock")
+	}
+
+	// Verify ProbeSandbox marks ForeignStateLeak when dfs_cli_source_visible is true.
+	m, _ := sampleManifest(t)
+	trials, err := manifest.Compile(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeCommandRunner{
+		handler: func(_ context.Context, call fakeCmdCall) (CommandResult, error) {
+			switch call.Name {
+			case "harbor":
+				if len(call.Args) > 0 && call.Args[0] == "--version" {
+					return CommandResult{Stdout: "0.28.0\n"}, nil
+				}
+				trialsDir := flagArgValue(call.Args, "--trials-dir")
+				agentDir := filepath.Join(trialsDir, "t1", "agent")
+				_ = os.MkdirAll(agentDir, 0o755)
+				raw, _ := json.Marshal(sandboxContainerOutput{
+					ContainerID:         "c-leak",
+					PiVersion:           "1.10.0",
+					DFSCLIAvailable:     true,
+					DFSCLIVersion:       "4.3.0",
+					DFSCLISourceVisible: true,
+				})
+				_ = os.WriteFile(filepath.Join(agentDir, "probe_result.json"), raw, 0o600)
+				return CommandResult{}, nil
+			case "pi":
+				return CommandResult{Stdout: "1.10.0\n"}, nil
+			case "dfs-cli":
+				if len(call.Args) > 0 && call.Args[0] == "--version" {
+					return CommandResult{Stdout: "dfs-cli 4.3.0\n"}, nil
+				}
+				return CommandResult{Stdout: "agent_before_settle\nagent_settled\n[DFS-PI]\ndfs-cli\n"}, nil
+			case "docker":
+				return CommandResult{Stdout: "sha256:base-img\n"}, nil
+			}
+			return CommandResult{}, nil
+		},
+	}
+	adapter := NewHarborLiveAdapter(LiveConfig{
+		BaseImage:    "dfs-eval-sandbox:pi-1.10.0",
+		ListenAddr:   "127.0.0.1:0",
+		GatewayHost:  "127.0.0.1",
+		DFSCLISrcDir: t.TempDir(),
+		DFSSkillsDir: t.TempDir(),
+		CmdRunner:    fake,
+	})
+	defer adapter.Close()
+	if err := os.MkdirAll(filepath.Join(adapter.cfg.DFSCLISrcDir, "dfs_cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(adapter.cfg.DFSCLISrcDir, "dfs_cli", "__init__.py"), []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(adapter.cfg.DFSSkillsDir, "dfs-debug"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(adapter.cfg.DFSSkillsDir, "dfs-debug", "SKILL.md"), []byte("# ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.ProbeTools(context.Background(), m); err != nil {
+		t.Fatalf("ProbeTools failed: %v", err)
+	}
+	var groupB manifest.TrialSpec
+	for _, tr := range trials {
+		if tr.Group == manifest.GroupB {
+			groupB = tr
+			break
+		}
+	}
+	sbx, err := adapter.ProbeSandbox(context.Background(), groupB)
+	if err != nil {
+		t.Fatalf("ProbeSandbox error: %v", err)
+	}
+	if !sbx.Observation.ForeignStateLeak || !sbx.DFSCLISourceVisible {
+		t.Fatalf("expected ForeignStateLeak=true and DFSCLISourceVisible=true when dfs_cli_source_visible=true")
+	}
+	if violations := collectIsolationViolations(sbx); len(violations) == 0 || !strings.Contains(violations[0], "dfs-cli source visible") {
+		t.Fatalf("expected collectIsolationViolations to report dfs-cli source visibility, got %v", violations)
+	}
 }
