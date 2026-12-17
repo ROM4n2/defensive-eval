@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"dfs-eval/internal/budget"
+	"dfs-eval/internal/experiment"
 	"dfs-eval/internal/manifest"
 	"dfs-eval/internal/preflight"
 	"dfs-eval/internal/report"
@@ -486,5 +487,145 @@ func TestCLIPreflightCommand(t *testing.T) {
 	var savedRep preflight.Report
 	if err := json.Unmarshal(savedBytes, &savedRep); err != nil || !savedRep.Admitted {
 		t.Fatalf("unexpected saved preflight report: err=%v rep=%+v", err, savedRep)
+	}
+}
+
+type cliSimTrialBackend struct{}
+
+func (cliSimTrialBackend) RunMeteringProbe(_ context.Context, spec manifest.TrialSpec, _ experiment.EphemeralKey) (experiment.MeteringProbeResult, error) {
+	return experiment.MeteringProbeResult{
+		ObservedModelID:  spec.Model.ModelID,
+		KeyIsolated:      true,
+		CancelReconciled: true,
+		ProbeDigest:      "sha256:cli-meter-ok",
+		UsageEvents: []budget.UsageEvent{{
+			TrialKey: spec.TrialKey, RequestID: "meter-1", Stage: budget.StageAgent, ModelID: spec.Model.ModelID, InputTokens: 5, DurationMS: 10,
+		}},
+	}, nil
+}
+
+func (cliSimTrialBackend) ExecuteTrial(_ context.Context, spec manifest.TrialSpec, attempt int, _ experiment.EphemeralKey) (experiment.TrialExecution, error) {
+	cand := "sha256:cand-" + string(spec.Group)
+	return experiment.TrialExecution{
+		Executor: &rootContractExecutor{
+			obsFn:  runner.DefaultObservation,
+			result: runner.ProcessResult{Outcome: runner.OutcomeCompleted, CandidateDigest: cand},
+		},
+		UsageEvents: []budget.UsageEvent{{
+			TrialKey: spec.TrialKey, RequestID: "r1", Stage: budget.StageAgent, ModelID: spec.Model.ModelID, InputTokens: 100, DurationMS: 50,
+		}},
+		Evidence: verdict.Evidence{
+			TrialKey: spec.TrialKey, TaskID: spec.TaskID, Group: spec.Group, Attempt: attempt,
+			ExperimentDigest: spec.ExperimentDigest, BaselineSHA: spec.BaselineSHA, CandidateDigest: cand,
+			VerifierVersion: spec.Verifier.Version, VerifierDigest: spec.Verifier.Digest,
+			RequiredCases: append([]string(nil), spec.ExistingTests...), ExecutedCases: append([]string(nil), spec.ExistingTests...),
+			TotalExecuted: len(spec.ExistingTests), VerifierPassed: true, ConstraintsSatisfied: true,
+			LogDigest: "sha256:log-" + string(spec.Group),
+		},
+		CandidateSummary: "sample patch",
+	}, nil
+}
+
+func TestCLIRunCommandFailClosedAndInjectedRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "manifest.json")
+	payload := `{
+  "schema_version": "v1",
+  "mode": "sample",
+  "seed": 7,
+  "repeats": 1,
+  "model": {
+    "provider": "anthropic",
+    "model_id": "claude-sonnet-4-6",
+    "reasoning_effort": "high",
+    "pi_version": "1.10.0",
+    "harbor_version": "0.28.0"
+  },
+  "environment": {
+    "base_image_digest": "sha256:base",
+    "instructions_digest": "sha256:instr",
+    "tools": ["bash", "read", "edit"],
+    "permissions": ["workspace-write"]
+  },
+  "dfs_snapshot": {
+    "skills_version": "4.1.0",
+    "skills_digest": "sha256:skills",
+    "cli_version": "4.3.0",
+    "cli_digest": "sha256:cli",
+    "hooks_digest": "sha256:hooks"
+  },
+  "budget": {
+    "timeout_seconds": 600,
+    "max_cost_nano_usd": 2000000000
+  },
+  "price_table": {
+    "version": "2026-12-17",
+    "currency": "USD",
+    "input_per_1m_nano_usd": 3000000000,
+    "output_per_1m_nano_usd": 15000000000,
+    "cache_read_per_1m_nano_usd": 300000000,
+    "cache_write_per_1m_nano_usd": 3750000000
+  },
+  "verifier": {
+    "version": "v1",
+    "digest": "sha256:v1"
+  },
+  "tasks": [
+    {
+      "id": "sample-1",
+      "source": "owned",
+      "category": "local_fix",
+      "baseline_sha": "deadbeef",
+      "prompt_digest": "sha256:p1",
+      "existing_tests": ["go test ."],
+      "hidden_verifier_hash": "sha256:h1",
+      "hard_constraints": ["no-network"],
+      "reference_fix_digest": "sha256:r1",
+      "c_entry": "dfs-debug"
+    }
+  ]
+}`
+	if err := os.WriteFile(manifestPath, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.ParseManifest([]byte(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trials, err := manifest.Compile(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admittedBytes, _ := json.Marshal(preflight.Report{
+		SchemaVersion:     "v1",
+		ExperimentDigest:  trials[0].ExperimentDigest,
+		EnvironmentDigest: "sha256:live-env",
+		Admitted:          true,
+		EvidenceSource:    preflight.EvidenceLive,
+	})
+	preflightPath := filepath.Join(dir, "preflight.json")
+	if err := os.WriteFile(preflightPath, admittedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default CLI `run` must fail closed without invoking paid models.
+	if err := run([]string{"run", "--preflight", preflightPath, "--out", filepath.Join(dir, "out1"), manifestPath}, &bytes.Buffer{}, &bytes.Buffer{}); !errors.Is(err, experiment.ErrExecutorUnconfigured) {
+		t.Fatalf("expected ErrExecutorUnconfigured from default CLI run, got %v", err)
+	}
+
+	// Injected backend completes all 3 trials and produces M5 report.
+	outDir := filepath.Join(dir, "out2")
+	var stdout, stderr bytes.Buffer
+	if err := runWithDeps([]string{"run", "--preflight", preflightPath, "--out", outDir, manifestPath}, &stdout, &stderr, cliDeps{
+		trialBackend: cliSimTrialBackend{},
+	}); err != nil {
+		t.Fatalf("CLI run with injected backend failed: %v (stderr=%s)", err, stderr.String())
+	}
+	var sum experiment.RunSummary
+	if err := json.Unmarshal(stdout.Bytes(), &sum); err != nil {
+		t.Fatalf("unmarshal run summary: %v", err)
+	}
+	if sum.PlannedCount != 3 || sum.ValidCount != 3 || !sum.MeteringVerified {
+		t.Fatalf("unexpected CLI run summary: %+v", sum)
 	}
 }
