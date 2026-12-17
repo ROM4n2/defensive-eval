@@ -270,6 +270,9 @@ func VerifyEvaluatorCounterexamples(spec manifest.TrialSpec) CounterexampleRepor
 
 	// Positive baselines prove the evaluator accepts valid inputs before negative mutations are applied.
 	validObs := runner.DefaultObservation(spec)
+	if spec.Group == manifest.GroupC && spec.EntrySkill != "" && !slices.Contains(validObs.SkillsLoaded, spec.EntrySkill) {
+		validObs.SkillsLoaded = append(validObs.SkillsLoaded, spec.EntrySkill)
+	}
 	baseAttestErr := runner.Attest(spec, validObs)
 	cases = append(cases, CounterexampleCase{
 		Name:   "baseline_attest_valid",
@@ -690,6 +693,9 @@ func evaluateVerifierProbe(
 func evaluateTimeoutProbe(res TimeoutProbeResult, err error, seenContainers map[string]string) (TimeoutPreflightSummary, CheckResult) {
 	cid := strings.TrimSpace(res.ContainerID)
 	residuals := res.ResidualContainers + res.ResidualTempDirs + res.ResidualStateFiles
+	if res.ResidualContainers < 0 || res.ResidualTempDirs < 0 || res.ResidualStateFiles < 0 {
+		residuals = -1
+	}
 	summary := TimeoutPreflightSummary{
 		ContainerID:            cid,
 		Outcome:                res.Outcome,
