@@ -231,6 +231,7 @@ func TestPaidCellMeteringProxyWiringAndFailClosedGuards(t *testing.T) {
 	adm.AdmissionDigest, _ = computeAdmissionDigest(adm)
 
 	sr := &paidStubRunner{t: t, realSecret: realSecret}
+	var observedModels []string
 	h := New(Config{
 		CmdRunner:      sr,
 		GatewayHost:    "127.0.0.1",
@@ -243,6 +244,9 @@ func TestPaidCellMeteringProxyWiringAndFailClosedGuards(t *testing.T) {
 		},
 		SubjectSpecs: map[string]subject.Spec{
 			"ext:claude-code": subject.ClaudeCodePreset(subject.PresetOptions{Model: "claude-sonnet-4-6"}),
+		},
+		OnChargeRecord: func(_ string, rec gateway.ChargeRecord) {
+			observedModels = append(observedModels, rec.Model)
 		},
 	})
 	be, err := h.CoordinatorBackend(plan, adm)
@@ -277,6 +281,9 @@ func TestPaidCellMeteringProxyWiringAndFailClosedGuards(t *testing.T) {
 	if intents != 1 || chargesSeen != 1 {
 		t.Fatalf("expected 1 intent and 1 charge callback, got intents=%d charges=%d", intents, chargesSeen)
 	}
+	if len(observedModels) != 1 || observedModels[0] != "claude-sonnet-4-6" {
+		t.Fatalf("expected observed model claude-sonnet-4-6, got %v", observedModels)
+	}
 
 	// Probe staging regression: probe-* must stage probe calc.py repo even when BaselineFiles & SubjectSpecs are set.
 	engPlan, err := core.Parse([]byte(`{"schema_version":"eval/1","seed":1,"repeats":1,"cells":[{"task":{"domain":"engineering/1","input":"fix","constraints":["protect-tests"]},"assessment":{"rule":"pytest/1","required":["test_existing.py"]},"subject":{"adapter":"ext:claude-code"},"binding":{"timeout_ms":5000,"environment":"box:eng","max_nano_usd":"0"}}]}`))
@@ -308,5 +315,95 @@ func TestPaidCellMeteringProxyWiringAndFailClosedGuards(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(probeTaskDir, "tests", "probe_repo", "app.py")); !os.IsNotExist(err) {
 		t.Fatalf("probe-good erroneously staged non-probe BaselineFiles app.py")
+	}
+
+	// Non-probe TaskBaselines must stage full repo (including hidden tests) for verifier,
+	// and non-hidden files only into environment/repo for agent container.
+	hTask := New(Config{
+		CmdRunner: noopRunner{},
+		TaskBaselines: map[string]map[string]string{
+			engPlan.Cells[0].TaskID: {
+				"calc.py":                    "def add(a, b): return a - b\n",
+				"test_existing.py":           "from calc import add\ndef test_z(): assert add(0, 0) == 0\n",
+				"test_hidden.py":             "from calc import add\ndef test_h(): assert add(2, 3) == 5\n",
+				"test_hidden2.py":            "def test_h2(): assert True\n",
+				"hidden_test.py":             "def test_h3(): assert True\n",
+				"tests/hidden/test_eval.py":  "def test_h4(): assert True\n",
+			},
+		},
+		SubjectSpecs: map[string]subject.Spec{
+			"ext:claude-code": subject.ClaudeCodePreset(subject.PresetOptions{}),
+		},
+	})
+	execTaskDir := t.TempDir()
+	if err := hTask.stageTaskDir(execTaskDir, engPlan.Cells[0], evalproc.Request{
+		Protocol:    ProtocolVersion,
+		Attempt:     "exec-1",
+		Input:       evalproc.Artifact{Type: "engineering/1", Path: "task.json"},
+		OutputTypes: []string{"engineering.candidate/1"},
+		TimeoutMS:   5000,
+	}, gatewayEndpoint{}, "exec-1"); err != nil {
+		t.Fatalf("stageTaskDir exec-1 failed: %v", err)
+	}
+	for _, want := range []string{"calc.py", "test_existing.py", "test_hidden.py", "test_hidden2.py", "hidden_test.py", "tests/hidden/test_eval.py"} {
+		if _, err := os.Stat(filepath.Join(execTaskDir, "tests", "probe_repo", filepath.FromSlash(want))); err != nil {
+			t.Fatalf("verifier missing %s: %v", want, err)
+		}
+	}
+	for _, want := range []string{"calc.py", "test_existing.py"} {
+		if _, err := os.Stat(filepath.Join(execTaskDir, "environment", "repo", want)); err != nil {
+			t.Fatalf("agent environment/repo missing %s: %v", want, err)
+		}
+	}
+	for _, forbidden := range []string{"test_hidden.py", "test_hidden2.py", "hidden_test.py", "tests/hidden/test_eval.py"} {
+		if _, err := os.Stat(filepath.Join(execTaskDir, "environment", "repo", filepath.FromSlash(forbidden))); !os.IsNotExist(err) {
+			t.Fatalf("agent environment/repo leaked %s", forbidden)
+		}
+	}
+	dfBytes, err := os.ReadFile(filepath.Join(execTaskDir, "environment", "Dockerfile"))
+	if err != nil || !strings.Contains(string(dfBytes), "COPY repo /workspace/repo") {
+		t.Fatalf("agent Dockerfile missing COPY repo /workspace/repo: %q err=%v", string(dfBytes), err)
+	}
+
+	// Hidden-only TaskBaselines must NOT emit a dangling COPY repo /workspace/repo.
+	hHiddenOnly := New(Config{
+		CmdRunner: noopRunner{},
+		TaskBaselines: map[string]map[string]string{
+			engPlan.Cells[0].TaskID: {
+				"test_hidden.py": "def test_h(): assert True\n",
+			},
+		},
+	})
+	hiddenOnlyDir := t.TempDir()
+	if err := hHiddenOnly.stageTaskDir(hiddenOnlyDir, engPlan.Cells[0], evalproc.Request{
+		Protocol:    ProtocolVersion,
+		Attempt:     "exec-honly",
+		Input:       evalproc.Artifact{Type: "engineering/1", Path: "task.json"},
+		OutputTypes: []string{"engineering.candidate/1"},
+		TimeoutMS:   5000,
+	}, gatewayEndpoint{}, "exec-honly"); err != nil {
+		t.Fatalf("stageTaskDir exec-honly failed: %v", err)
+	}
+	dfHidden, err := os.ReadFile(filepath.Join(hiddenOnlyDir, "environment", "Dockerfile"))
+	if err != nil || strings.Contains(string(dfHidden), "COPY repo /workspace/repo") {
+		t.Fatalf("hidden-only baseline emitted dangling COPY repo: %q err=%v", string(dfHidden), err)
+	}
+
+	// Legacy BaselineFiles remains strictly verifier-only (never staged into agent environment/repo).
+	legacyDir := t.TempDir()
+	if err := hProbe.stageTaskDir(legacyDir, engPlan.Cells[0], evalproc.Request{
+		Protocol:    ProtocolVersion,
+		Attempt:     "exec-legacy",
+		Input:       evalproc.Artifact{Type: "engineering/1", Path: "task.json"},
+		OutputTypes: []string{"engineering.candidate/1"},
+		TimeoutMS:   5000,
+	}, gatewayEndpoint{}, "exec-legacy"); err != nil {
+		t.Fatalf("stageTaskDir exec-legacy failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(legacyDir, "tests", "probe_repo", "app.py")); err != nil {
+		t.Fatalf("legacy BaselineFiles missing in verifier: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(legacyDir, "environment", "repo")); !os.IsNotExist(err) {
+		t.Fatalf("legacy BaselineFiles leaked into agent environment/repo")
 	}
 }

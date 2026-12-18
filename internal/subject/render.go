@@ -95,11 +95,6 @@ def build_cmd(prompt, env):
     override_key = SPEC.get("binary_env_override") or ""
     binary = (env.get(override_key) if override_key else None) or SPEC["binary"]
     cmd = [binary]
-    prompt_flag = SPEC.get("prompt_flag") or ""
-    if prompt_flag:
-        cmd.extend([prompt_flag, prompt])
-    else:
-        cmd.append(prompt)
     cmd.extend(SPEC.get("base_args") or [])
     if SPEC.get("disallowed_flag") and SPEC.get("disallowed"):
         cmd.extend([SPEC["disallowed_flag"], ",".join(SPEC["disallowed"])])
@@ -109,6 +104,11 @@ def build_cmd(prompt, env):
         cmd.extend([SPEC["model_flag"], SPEC["model"]])
     if SPEC.get("budget_flag") and SPEC.get("max_budget_usd"):
         cmd.extend([SPEC["budget_flag"], SPEC["max_budget_usd"]])
+    prompt_flag = SPEC.get("prompt_flag") or ""
+    if prompt_flag:
+        cmd.extend([prompt_flag, prompt])
+    else:
+        cmd.append(prompt)
     return cmd
 
 def parse_stdout(stdout, rc):
@@ -166,6 +166,24 @@ def cmd_run(in_dir, out_dir):
     with tempfile.TemporaryDirectory(prefix="subject_ws_") as tmp:
         work_dir = pathlib.Path(tmp) / "repo"
         work_dir.mkdir(parents=True, exist_ok=True)
+        if SPEC.get("models_config_format") == "pi-models-json" and base_url and SPEC.get("model"):
+            agent_dir = pathlib.Path(tmp) / "agent_cfg"
+            agent_dir.mkdir(parents=True, exist_ok=True)
+            api_key_ref = ("$" + SPEC["env_api_key"]) if SPEC.get("env_api_key") else ""
+            models_doc = {
+                "providers": {
+                    "dfs-gateway": {
+                        "baseUrl": base_url,
+                        "api": "openai-completions",
+                        "apiKey": api_key_ref,
+                        "authHeader": True,
+                        "models": [{"id": SPEC["model"]}],
+                    }
+                }
+            }
+            (agent_dir / "models.json").write_text(json.dumps(models_doc), encoding="utf-8")
+            env["PI_CODING_AGENT_DIR"] = str(agent_dir)
+            cmd[1:1] = ["--provider", "dfs-gateway"]
         base_ref = "HEAD"
         if dom.startswith("engineering"):
             base_ref = copy_workspace(work_dir)

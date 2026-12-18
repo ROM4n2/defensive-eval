@@ -63,7 +63,9 @@ type Config struct {
 	PriceTable            gateway.PriceTable
 	SubjectScripts        map[string]string       // optional adapter -> script body
 	SubjectSpecs          map[string]subject.Spec // optional adapter -> declarative Spec rendered on demand
-	BaselineFiles         map[string]string       // optional rel_path -> content for verifier baseline
+	BaselineFiles         map[string]string            // optional rel_path -> content for verifier-only baseline
+	TaskBaselines         map[string]map[string]string // optional task_id -> (rel_path -> content); verifier gets all, agent gets non-hidden subset
+	OnChargeRecord        func(attemptToken string, rec gateway.ChargeRecord) // optional; must be goroutine-safe when jobs > 1
 	LiveAuthorized        bool
 	ZeroCostOnly          bool
 	RequireGatewayTraffic bool
@@ -381,6 +383,14 @@ func (a *coordinatorAdapter) Execute(ctx context.Context, req coordinator.Attemp
 	if proxy != nil {
 		_ = proxy.Close()
 		for _, rec := range proxy.Charges() {
+			if a.harbor.cfg.OnChargeRecord != nil {
+				obs := rec
+				if rec.CostNanoUSD != nil {
+					v := *rec.CostNanoUSD
+					obs.CostNanoUSD = &v
+				}
+				a.harbor.cfg.OnChargeRecord(req.AttemptToken, obs)
+			}
 			charges = append(charges, core.Charge{Request: rec.LocalRequestID, Cost: rec.CostNanoUSD})
 		}
 	} else if !paid {

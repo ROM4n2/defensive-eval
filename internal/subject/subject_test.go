@@ -26,6 +26,7 @@ func TestSpecValidationAndDockerfile(t *testing.T) {
 		{Name: "x", Binary: "x", Protocol: "grpc", ResultFormat: "raw"},
 		{Name: "x", Binary: "x", ResultFormat: "xml"},
 		{Name: "x", Binary: "x", EnvAPIKey: "BAD-KEY", ResultFormat: "raw"},
+		{Name: "x", Binary: "x", ResultFormat: "raw", ModelsConfigFormat: "unknown-fmt"},
 	} {
 		if err := ValidateSpec(bad); err == nil {
 			t.Fatalf("expected error for invalid spec %+v", bad)
@@ -136,6 +137,7 @@ if mode == "fail":
 if mode == "claude_ok":
     assert os.environ.get("ANTHROPIC_BASE_URL") == "http://127.0.0.1:9999", os.environ.get("ANTHROPIC_BASE_URL")
     assert os.environ.get("ANTHROPIC_API_KEY") == "tok-123"
+    assert os.environ.get("IS_SANDBOX") == "1"
     pathlib.Path("calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     pathlib.Path("helper.py").write_text("OK = True\n", encoding="utf-8")
     pathlib.Path("__pycache__").mkdir(exist_ok=True)
@@ -165,6 +167,9 @@ elif mode == "custom_state":
 
 	// 1) ClaudeCodePreset -> engineering/1 patch including new untracked file.
 	claudeSpec := ClaudeCodePreset(PresetOptions{Binary: fakeCmd, Model: "claude-sonnet-4-6", MaxBudgetUSD: "0.25"})
+	if claudeSpec.ExtraEnv["IS_SANDBOX"] != "1" {
+		t.Fatalf("expected ClaudeCodePreset to set IS_SANDBOX=1 for root sandbox execution, got %+v", claudeSpec.ExtraEnv)
+	}
 	scriptSrc, err := RenderEntrypoint(claudeSpec)
 	if err != nil {
 		t.Fatal(err)
@@ -245,5 +250,76 @@ elif mode == "custom_state":
 	})
 	if err != nil || obsCustom.Outcome != evalproc.OutcomeCompleted || obsCustom.Digests["state.txt"] == "" {
 		t.Fatalf("custom JSON spec run failed: obs=%+v err=%v", obsCustom, err)
+	}
+
+	// 4) PiPreset with model writes ephemeral models.json (no plaintext token on disk) and passes --provider dfs-gateway.
+	piFakePy := filepath.Join(tmp, "fake_pi.py")
+	piFakeBody := `import json, os, pathlib, sys
+assert sys.argv[1:3] == ["--provider", "dfs-gateway"], sys.argv
+assert sys.argv[-2] == "-p", sys.argv
+assert "--model" in sys.argv and "group/cheap-first" in sys.argv, sys.argv
+agent_dir = pathlib.Path(os.environ["PI_CODING_AGENT_DIR"])
+pathlib.Path(os.environ["DFS_AGENT_DIR_MARKER"]).write_text(str(agent_dir), encoding="utf-8")
+models_raw = (agent_dir / "models.json").read_text(encoding="utf-8")
+assert "tok-secret-pi" not in models_raw, "plaintext api key leaked into models.json"
+m = json.loads(models_raw)["providers"]["dfs-gateway"]
+assert m["baseUrl"] == "http://127.0.0.1:9999/v1", m
+assert m["api"] == "openai-completions", m
+assert m["apiKey"] == "$OPENAI_API_KEY", m
+assert m["authHeader"] is True, m
+assert m["models"] == [{"id": "group/cheap-first"}], m
+assert os.environ["OPENAI_API_KEY"] == "tok-secret-pi"
+pathlib.Path("calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+print("ok")
+`
+	if err := os.WriteFile(piFakePy, []byte(piFakeBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	piFakeCmd := piFakePy
+	if runtime.GOOS == "windows" {
+		piFakeCmd = filepath.Join(tmp, "fake_pi.cmd")
+		if err := os.WriteFile(piFakeCmd, []byte("@echo off\r\n\""+pyBin+"\" \""+piFakePy+"\" %*\r\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := os.WriteFile(piFakePy, []byte("#!/usr/bin/env python3\n"+piFakeBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	piSpec := PiPreset(PresetOptions{Binary: piFakeCmd, Model: "group/cheap-first"})
+	piScriptSrc, err := RenderEntrypoint(piSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	piScriptPath := filepath.Join(tmp, "pi_entry.py")
+	if err := os.WriteFile(piScriptPath, []byte(piScriptSrc), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agentDirMarker := filepath.Join(tmp, "pi_agent_dir.txt")
+	piBox := &pythonScriptSandbox{
+		t:         t,
+		pythonBin: pyBin,
+		script:    piScriptPath,
+		workspace: ws,
+		taskJSON:  []byte(`{"domain":"engineering/1","input":"fix add","constraints":["protect-tests"]}`),
+		gwJSON:    []byte(`{"base_url":"http://127.0.0.1:9999","api_key":"tok-secret-pi"}`),
+		extraEnv:  []string{"DFS_AGENT_DIR_MARKER=" + agentDirMarker},
+	}
+	obsPi, err := evalproc.RunAttempt(t.Context(), piBox, evalproc.Request{
+		Protocol:    evalproc.Protocol,
+		Attempt:     "att-pi-1",
+		Input:       evalproc.Artifact{Type: "engineering/1", Path: "task.json"},
+		OutputTypes: []string{"engineering.candidate/1"},
+		TimeoutMS:   30000,
+	})
+	if err != nil || obsPi.Outcome != evalproc.OutcomeCompleted || obsPi.Digests["candidate.patch"] == "" {
+		t.Fatalf("pi models.json run failed: obs=%+v err=%v", obsPi, err)
+	}
+	recordedDir, err := os.ReadFile(agentDirMarker)
+	if err != nil {
+		t.Fatalf("missing recorded PI_CODING_AGENT_DIR marker: %v", err)
+	}
+	if _, err := os.Stat(strings.TrimSpace(string(recordedDir))); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral PI_CODING_AGENT_DIR was not cleaned up: %q err=%v", string(recordedDir), err)
 	}
 }

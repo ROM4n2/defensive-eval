@@ -34,6 +34,8 @@ func ClaudeCodePreset(opts PresetOptions) Spec {
 		BaseURLSuffix:     "", // Anthropic SDK appends /v1/messages itself
 		EnvBaseURL:        "ANTHROPIC_BASE_URL",
 		EnvAPIKey:         "ANTHROPIC_API_KEY",
+		// IS_SANDBOX=1 is strictly for isolated Docker containers where Claude Code runs as root.
+		ExtraEnv:          map[string]string{"IS_SANDBOX": "1"},
 		PromptFlag:        "-p",
 		BaseArgs: []string{
 			"--bare",
@@ -68,11 +70,12 @@ func PiPreset(opts PresetOptions) Spec {
 		BaseURLSuffix:     "/v1",
 		EnvBaseURL:        "OPENAI_BASE_URL",
 		EnvAPIKey:         "OPENAI_API_KEY",
-		PromptFlag:        "-p",
-		BaseArgs:          []string{"--no-session"},
-		ModelFlag:         "--model",
-		Model:             strings.TrimSpace(opts.Model),
-		ResultFormat:      "raw",
-		PromptPrefix:      opts.PromptPrefix,
+		PromptFlag:         "-p",
+		BaseArgs:           []string{"--no-session", "--no-context-files", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp"},
+		ModelFlag:          "--model",
+		Model:              strings.TrimSpace(opts.Model),
+		ResultFormat:       "raw",
+		ModelsConfigFormat: "pi-models-json",
+		PromptPrefix:       opts.PromptPrefix,
 	}
 }

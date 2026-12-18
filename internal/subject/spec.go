@@ -35,8 +35,9 @@ type Spec struct {
 	Tools             []string          `json:"tools,omitempty"`
 	DisallowedFlag    string            `json:"disallowed_flag,omitempty"`
 	Disallowed        []string          `json:"disallowed,omitempty"`
-	ResultFormat      string            `json:"result_format"` // "claude-json" | "json-result" | "raw"
-	PromptPrefix      string            `json:"prompt_prefix,omitempty"`
+	ResultFormat       string            `json:"result_format"` // "claude-json" | "json-result" | "raw"
+	ModelsConfigFormat string            `json:"models_config_format,omitempty"` // "" | "pi-models-json"
+	PromptPrefix       string            `json:"prompt_prefix,omitempty"`
 }
 
 // ValidateSpec enforces fail-closed validation on a declarative Harness Spec.
@@ -56,6 +57,11 @@ func ValidateSpec(s Spec) error {
 	case "claude-json", "json-result", "raw":
 	default:
 		return fmt.Errorf("unsupported subject result_format %q", s.ResultFormat)
+	}
+	switch s.ModelsConfigFormat {
+	case "", "pi-models-json":
+	default:
+		return fmt.Errorf("unsupported subject models_config_format %q", s.ModelsConfigFormat)
 	}
 	for _, key := range []string{s.BinaryEnvOverride, s.EnvBaseURL, s.EnvAPIKey} {
 		if key != "" && !safeEnvKeyRe.MatchString(key) {

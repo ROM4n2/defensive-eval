@@ -157,6 +157,47 @@ func (h *Harbor) cleanupTrialContainers(trialName string) error {
 	return nil
 }
 
+func isHiddenTestPath(rel string) bool {
+	parts := strings.Split(strings.ToLower(rel), "/")
+	for _, part := range parts[:len(parts)-1] {
+		if part == "hidden" || strings.HasPrefix(part, "hidden_") || strings.HasSuffix(part, "_hidden") {
+			return true
+		}
+	}
+	base := parts[len(parts)-1]
+	return base == "test_hidden.py" ||
+		strings.HasPrefix(base, "test_hidden") ||
+		strings.HasPrefix(base, "hidden_") ||
+		strings.Contains(base, "_hidden")
+}
+
+func writeBaselineDir(dstRoot string, files map[string]string, excludeHidden bool) (int, error) {
+	seenFold := make(map[string]string, len(files))
+	written := 0
+	for rel, content := range files {
+		if !validRelPath(rel) {
+			return 0, fmt.Errorf("unsafe baseline file path %q", rel)
+		}
+		fold := strings.ToLower(rel)
+		if prev, dup := seenFold[fold]; dup && prev != rel {
+			return 0, fmt.Errorf("case-colliding baseline file paths %q and %q", prev, rel)
+		}
+		seenFold[fold] = rel
+		if excludeHidden && isHiddenTestPath(rel) {
+			continue
+		}
+		p := filepath.Join(dstRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return 0, err
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			return 0, err
+		}
+		written++
+	}
+	return written, nil
+}
+
 func (h *Harbor) resolveSubjectScript(cell core.FrozenCell, label string) (string, error) {
 	if strings.HasPrefix(label, "probe-") {
 		return buildControlledProbeSubject(cell, label), nil
@@ -214,29 +255,27 @@ func (h *Harbor) stageTaskDir(taskDir string, cell core.FrozenCell, req evalproc
 		}
 	}
 
+	hasAgentRepo := false
 	if strings.HasPrefix(cell.Spec.Task.Domain, "engineering") {
 		if strings.HasPrefix(label, "probe-") {
 			if err := stageEngineeringProbeRepo(filepath.Join(taskDir, "tests", "probe_repo"), cell.Spec.Assessment.Required); err != nil {
 				return err
 			}
+		} else if taskFiles, hasTask := h.cfg.TaskBaselines[cell.TaskID]; hasTask {
+			if len(taskFiles) > 0 {
+				if _, err := writeBaselineDir(filepath.Join(taskDir, "tests", "probe_repo"), taskFiles, false); err != nil {
+					return err
+				}
+				written, err := writeBaselineDir(filepath.Join(taskDir, "environment", "repo"), taskFiles, true)
+				if err != nil {
+					return err
+				}
+				hasAgentRepo = written > 0
+			}
 		} else if len(h.cfg.BaselineFiles) > 0 {
-			seenFold := make(map[string]string, len(h.cfg.BaselineFiles))
-			for rel, content := range h.cfg.BaselineFiles {
-				if !validRelPath(rel) {
-					return fmt.Errorf("unsafe baseline file path %q", rel)
-				}
-				fold := strings.ToLower(rel)
-				if prev, dup := seenFold[fold]; dup && prev != rel {
-					return fmt.Errorf("case-colliding baseline file paths %q and %q", prev, rel)
-				}
-				seenFold[fold] = rel
-				p := filepath.Join(taskDir, "tests", "probe_repo", filepath.FromSlash(rel))
-				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-					return err
-				}
-				if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
-					return err
-				}
+			// Preserve legacy verifier-only contract for BaselineFiles (never copy into agent container).
+			if _, err := writeBaselineDir(filepath.Join(taskDir, "tests", "probe_repo"), h.cfg.BaselineFiles, false); err != nil {
+				return err
 			}
 		}
 	}
@@ -261,6 +300,9 @@ func (h *Harbor) stageTaskDir(taskDir string, cell core.FrozenCell, req evalproc
 		return err
 	}
 	df := fmt.Sprintf("FROM %s\nWORKDIR /workspace\n", cell.Spec.Binding.Environment)
+	if hasAgentRepo {
+		df += "COPY repo /workspace/repo\n"
+	}
 	if subjectScript != "" {
 		if err := os.WriteFile(filepath.Join(taskDir, "environment", "subject_entrypoint"), []byte(subjectScript), 0o755); err != nil {
 			return err
