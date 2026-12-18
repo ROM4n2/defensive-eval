@@ -705,6 +705,20 @@ func sanitizeBlindText(s string) string {
 	return strings.Join(kept, "\n")
 }
 
+var hostPathPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\/\s"']+`),
+	regexp.MustCompile(`/(?:Users|home)/[^/\s"']+`),
+}
+
+// RedactText strips known secret patterns and host user home paths before external bundle export.
+func RedactText(s string) string {
+	out := redactSecrets(s)
+	for _, re := range hostPathPatterns {
+		out = re.ReplaceAllString(out, "[REDACTED_PATH]")
+	}
+	return out
+}
+
 func redactSecrets(s string) string {
 	out := s
 	for _, re := range secretPatterns {

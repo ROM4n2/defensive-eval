@@ -17,6 +17,7 @@ import (
 	"dfs-eval/internal/harbor"
 	"dfs-eval/internal/manifest"
 	"dfs-eval/internal/preflight"
+	"dfs-eval/internal/readiness"
 	"dfs-eval/internal/report"
 	"dfs-eval/internal/store"
 )
@@ -55,9 +56,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 func runWithDeps(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	if len(args) == 0 {
-		return errors.New("usage: dfs-eval <plan|preflight|run|resume|status|report|compare|assess|store> ...")
+		return errors.New("usage: dfs-eval <plan|preflight|run|resume|status|report|compare|assess|readiness|store> ...")
 	}
 	switch args[0] {
+	case "readiness":
+		return readinessCLI(args[1:], stdout, stderr)
 	case "store":
 		return storeCLI(context.Background(), args[1:], stdout)
 	case "assess":
@@ -515,4 +518,48 @@ func statusVNextCLI(args []string, stdout, stderr io.Writer) (err error) {
 		return err
 	}
 	return json.NewEncoder(stdout).Encode(prog)
+}
+
+func readinessCLI(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("readiness", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	snapPath := fs.String("snapshot", "", "path to M14 readiness snapshot JSON")
+	polPath := fs.String("policy", "", "path to M14 release policy JSON")
+	outPack := fs.String("out-pack", "", "optional fresh output directory for sanitized readiness bundle")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*snapPath) == "" || strings.TrimSpace(*polPath) == "" || fs.NArg() != 0 {
+		return errors.New("usage: dfs-eval readiness --snapshot <snapshot.json> --policy <policy.json> [--out-pack <new-dir>]")
+	}
+	snapRaw, err := os.ReadFile(*snapPath)
+	if err != nil {
+		return fmt.Errorf("read snapshot: %w", err)
+	}
+	var snap readiness.Snapshot
+	sDec := json.NewDecoder(strings.NewReader(string(snapRaw)))
+	sDec.DisallowUnknownFields()
+	if err := sDec.Decode(&snap); err != nil {
+		return fmt.Errorf("parse snapshot: %w", err)
+	}
+	polRaw, err := os.ReadFile(*polPath)
+	if err != nil {
+		return fmt.Errorf("read policy: %w", err)
+	}
+	var pol readiness.ReleasePolicy
+	pDec := json.NewDecoder(strings.NewReader(string(polRaw)))
+	pDec.DisallowUnknownFields()
+	if err := pDec.Decode(&pol); err != nil {
+		return fmt.Errorf("parse policy: %w", err)
+	}
+	res, err := readiness.CheckReadiness(snap, pol)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*outPack) != "" {
+		if _, err := readiness.ExportSanitizedPack(*outPack, snap, res); err != nil {
+			return err
+		}
+	}
+	return json.NewEncoder(stdout).Encode(res)
 }
