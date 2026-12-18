@@ -14,6 +14,7 @@ import (
 	"dfs-eval/internal/coordinator"
 	"dfs-eval/internal/core"
 	"dfs-eval/internal/experiment"
+	"dfs-eval/internal/harbor"
 	"dfs-eval/internal/manifest"
 	"dfs-eval/internal/preflight"
 	"dfs-eval/internal/report"
@@ -28,6 +29,7 @@ type cliDeps struct {
 	coordinatorBackend    coordinator.Backend
 	coordinatorKeyIssuer  coordinator.KeyIssuer
 	coordinatorReconciler coordinator.Reconciler
+	harborCmdRunner       preflight.CommandRunner
 }
 
 func defaultLiveAdapterFactory(cfg preflight.LiveConfig) (preflight.Adapter, io.Closer, error) {
@@ -146,6 +148,39 @@ func runPreflightCLI(args []string, stdout, stderr io.Writer, deps cliDeps) erro
 	data, err := os.ReadFile(fs.Arg(0))
 	if err != nil {
 		return fmt.Errorf("read manifest: %w", err)
+	}
+	var header struct {
+		Version string `json:"schema_version"`
+	}
+	if err := json.Unmarshal(data, &header); err == nil && (header.Version == "eval/1" || header.Version == "matrix/1") {
+		plan, pErr := parseVNextPlan(data)
+		if pErr != nil {
+			return pErr
+		}
+		hCfg := harbor.Config{
+			CmdRunner:             deps.harborCmdRunner,
+			LiveAuthorized:        *live,
+			ZeroCostOnly:          true,
+			RequireGatewayTraffic: *live,
+		}
+		if *live && hCfg.CmdRunner == nil {
+			hCfg.CmdRunner = experiment.DefaultCommandRunner()
+		}
+		adm, probeErr := harbor.New(hCfg).Probe(context.Background(), plan)
+		raw, mErr := json.MarshalIndent(adm, "", "  ")
+		if mErr == nil {
+			raw = append(raw, '\n')
+			_, _ = stdout.Write(raw)
+			if strings.TrimSpace(*outPath) != "" {
+				if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
+					return fmt.Errorf("create report output directory: %w", err)
+				}
+				if err := os.WriteFile(*outPath, raw, 0o600); err != nil {
+					return fmt.Errorf("write admission report: %w", err)
+				}
+			}
+		}
+		return probeErr
 	}
 	m, err := manifest.ParseManifest(data)
 	if err != nil {
@@ -310,6 +345,7 @@ func runVNextCLI(args []string, stdout, stderr io.Writer, deps cliDeps) (err err
 	fs.SetOutput(stderr)
 	storeDir := fs.String("store", "", "store directory")
 	runID := fs.String("run-id", "", "optional explicit run ID")
+	admissionPath := fs.String("admission", "", "path to live Harbor admission JSON")
 	jobs := fs.Int("jobs", 1, "bounded concurrency (default 1)")
 	maxRetries := fs.Int("max-infra-retries", 0, "bounded retry limit for confirmed retryable infra errors")
 	maxTotal := fs.Int64("max-total-nano-usd", -1, "optional run-wide total budget limit in nanoUSD")
@@ -317,10 +353,7 @@ func runVNextCLI(args []string, stdout, stderr io.Writer, deps cliDeps) (err err
 		return err
 	}
 	if strings.TrimSpace(*storeDir) == "" || fs.NArg() != 1 {
-		return errors.New("usage: dfs-eval run --store <store-dir> [--run-id ID] [--jobs 1] [--max-infra-retries N] <plan.json>")
-	}
-	if deps.coordinatorBackend == nil {
-		return coordinator.ErrBackendUnconfigured
+		return errors.New("usage: dfs-eval run --store <store-dir> [--admission FILE] [--run-id ID] [--jobs 1] [--max-infra-retries N] <plan.json>")
 	}
 	data, err := os.ReadFile(fs.Arg(0))
 	if err != nil {
@@ -329,6 +362,33 @@ func runVNextCLI(args []string, stdout, stderr io.Writer, deps cliDeps) (err err
 	plan, err := parseVNextPlan(data)
 	if err != nil {
 		return err
+	}
+	backend := deps.coordinatorBackend
+	if strings.TrimSpace(*admissionPath) != "" {
+		admRaw, err := os.ReadFile(*admissionPath)
+		if err != nil {
+			return fmt.Errorf("read admission: %w", err)
+		}
+		var adm harbor.Admission
+		if err := json.Unmarshal(admRaw, &adm); err != nil {
+			return fmt.Errorf("parse admission: %w", err)
+		}
+		if backend == nil {
+			cmdRunner := deps.harborCmdRunner
+			if cmdRunner == nil {
+				cmdRunner = experiment.DefaultCommandRunner()
+			}
+			hb, err := harbor.New(harbor.Config{CmdRunner: cmdRunner, LiveAuthorized: true, ZeroCostOnly: adm.ZeroCostEndpoint}).CoordinatorBackend(plan, adm)
+			if err != nil {
+				return err
+			}
+			backend = hb
+		} else if err := harbor.VerifyAdmission(plan, adm); err != nil {
+			return err
+		}
+	}
+	if backend == nil {
+		return coordinator.ErrBackendUnconfigured
 	}
 	ctx := context.Background()
 	s, err := store.OpenStore(ctx, *storeDir)
@@ -347,7 +407,7 @@ func runVNextCLI(args []string, stdout, stderr io.Writer, deps cliDeps) (err err
 		v := *maxTotal
 		opts.MaxTotalNanoUSD = &v
 	}
-	c := coordinator.New(s, deps.coordinatorBackend, opts)
+	c := coordinator.New(s, backend, opts)
 	var prog coordinator.Progress
 	if strings.TrimSpace(*runID) != "" {
 		prog, err = c.StartRun(ctx, plan, core.RunID(strings.TrimSpace(*runID)))
@@ -364,15 +424,13 @@ func resumeVNextCLI(args []string, stdout, stderr io.Writer, deps cliDeps) (err 
 	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	storeDir := fs.String("store", "", "store directory")
+	admissionPath := fs.String("admission", "", "path to live Harbor admission JSON")
 	jobs := fs.Int("jobs", 1, "bounded concurrency (default 1)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*storeDir) == "" || fs.NArg() != 1 {
-		return errors.New("usage: dfs-eval resume --store <store-dir> [--jobs 1] <run-id>")
-	}
-	if deps.coordinatorBackend == nil {
-		return coordinator.ErrBackendUnconfigured
+		return errors.New("usage: dfs-eval resume --store <store-dir> [--admission FILE] [--jobs 1] <run-id>")
 	}
 	ctx := context.Background()
 	s, err := store.OpenStore(ctx, *storeDir)
@@ -381,7 +439,39 @@ func resumeVNextCLI(args []string, stdout, stderr io.Writer, deps cliDeps) (err 
 	}
 	defer func() { err = errors.Join(err, s.Close()) }()
 
-	c := coordinator.New(s, deps.coordinatorBackend, coordinator.Options{
+	backend := deps.coordinatorBackend
+	if strings.TrimSpace(*admissionPath) != "" {
+		rec, err := s.LoadRun(ctx, core.RunID(fs.Arg(0)))
+		if err != nil {
+			return err
+		}
+		admRaw, err := os.ReadFile(*admissionPath)
+		if err != nil {
+			return fmt.Errorf("read admission: %w", err)
+		}
+		var adm harbor.Admission
+		if err := json.Unmarshal(admRaw, &adm); err != nil {
+			return fmt.Errorf("parse admission: %w", err)
+		}
+		if backend == nil {
+			cmdRunner := deps.harborCmdRunner
+			if cmdRunner == nil {
+				cmdRunner = experiment.DefaultCommandRunner()
+			}
+			hb, err := harbor.New(harbor.Config{CmdRunner: cmdRunner, LiveAuthorized: true, ZeroCostOnly: adm.ZeroCostEndpoint}).CoordinatorBackend(rec.Plan, adm)
+			if err != nil {
+				return err
+			}
+			backend = hb
+		} else if err := harbor.VerifyAdmission(rec.Plan, adm); err != nil {
+			return err
+		}
+	}
+	if backend == nil {
+		return coordinator.ErrBackendUnconfigured
+	}
+
+	c := coordinator.New(s, backend, coordinator.Options{
 		Jobs:       *jobs,
 		KeyIssuer:  deps.coordinatorKeyIssuer,
 		Reconciler: deps.coordinatorReconciler,

@@ -23,6 +23,9 @@ type GatewayRequestRecord struct {
 	ReceivedAt         time.Time
 }
 
+// MockGatewayAPIKey returns the zero-cost local preflight mock gateway bearer token.
+func MockGatewayAPIKey() string { return mockGatewayAPIKey }
+
 // MockGateway is an in-process zero-cost OpenAI-compatible SSE endpoint for preflight probes.
 type MockGateway struct {
 	mu       sync.Mutex
