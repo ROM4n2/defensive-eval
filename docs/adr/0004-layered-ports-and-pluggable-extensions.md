@@ -1,11 +1,13 @@
 ---
 title: "ADR-0004: 严格四层端口架构、目录式可插拔扩展与机械防腐门禁"
 date: 2026-12-19
-status: accepted
+status: superseded
 decision-makers: dfs-eval 项目负责人
 ---
 
 # ADR-0004：严格四层端口架构、目录式可插拔扩展与机械防腐门禁
+
+> **状态说明**：本决策已被 [ADR-0005](0005-three-layer-funnel-and-ergonomic-eval.md) 正式替代（原因：四层 11 包仍保留跨 8 包的 `internal/harbor` 巨石与 7 跳 Harbor/Python 链路，且把多份内部 JSON 协议直接暴露给用户）。保留本文作为架构演进记录。
 
 承接 [ADR-0002](0002-agent-evaluation-core.md) 与 [ADR-0003](0003-evaluation-contracts.md)。本决策正式锁定评测系统的模块分层矩阵、四类标准可插拔端口、声明式装配入口以及仓库级机械防腐门禁；本记录不表示目标重构已完成，后续落地必须经 `dfs-plan` 锁定契约后分里程碑实施。
 
