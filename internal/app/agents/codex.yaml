@@ -1,0 +1,15 @@
+name: codex
+# Note: non-interactive CLI flags are experimental until live container run in M6.
+protocol: openai-responses
+base_url_suffix: /v1
+default_model: gpt-5
+command:
+  - codex
+  - exec
+  - --full-auto
+  - --model
+  - "{{MODEL}}"
+  - "{{PROMPT}}"
+env:
+  OPENAI_BASE_URL: "{{BASE_URL}}"
+  OPENAI_API_KEY: "{{API_KEY}}"

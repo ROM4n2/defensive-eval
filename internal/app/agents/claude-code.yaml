@@ -1,0 +1,16 @@
+name: claude-code
+protocol: anthropic-messages
+base_url_suffix: ""
+default_model: claude-sonnet-4-6
+command:
+  - claude
+  - -p
+  - "{{PROMPT}}"
+  - --model
+  - "{{MODEL}}"
+  - --output-format
+  - json
+  - --dangerously-skip-permissions
+env:
+  ANTHROPIC_BASE_URL: "{{BASE_URL}}"
+  ANTHROPIC_API_KEY: "{{API_KEY}}"
