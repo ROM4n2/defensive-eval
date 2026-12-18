@@ -11,17 +11,23 @@ import (
 	"path/filepath"
 	"strings"
 
+	"dfs-eval/internal/coordinator"
+	"dfs-eval/internal/core"
 	"dfs-eval/internal/experiment"
 	"dfs-eval/internal/manifest"
 	"dfs-eval/internal/preflight"
 	"dfs-eval/internal/report"
+	"dfs-eval/internal/store"
 )
 
 type cliDeps struct {
-	preflightAdapter preflight.Adapter
-	newLiveAdapter   func(preflight.LiveConfig) (preflight.Adapter, io.Closer, error)
-	trialBackend     experiment.TrialBackend
-	keyIssuer        experiment.GatewayKeyIssuer
+	preflightAdapter      preflight.Adapter
+	newLiveAdapter        func(preflight.LiveConfig) (preflight.Adapter, io.Closer, error)
+	trialBackend          experiment.TrialBackend
+	keyIssuer             experiment.GatewayKeyIssuer
+	coordinatorBackend    coordinator.Backend
+	coordinatorKeyIssuer  coordinator.KeyIssuer
+	coordinatorReconciler coordinator.Reconciler
 }
 
 func defaultLiveAdapterFactory(cfg preflight.LiveConfig) (preflight.Adapter, io.Closer, error) {
@@ -46,9 +52,19 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 func runWithDeps(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	if len(args) == 0 {
-		return errors.New("usage: dfs-eval <plan|preflight|run|report> ...")
+		return errors.New("usage: dfs-eval <plan|preflight|run|resume|status|report|compare|assess|store> ...")
 	}
 	switch args[0] {
+	case "store":
+		return storeCLI(context.Background(), args[1:], stdout)
+	case "assess":
+		return assessCLI(args[1:], stdout)
+	case "compare":
+		return compareCLI(args[1:])
+	case "resume":
+		return resumeVNextCLI(args[1:], stdout, stderr, deps)
+	case "status":
+		return statusVNextCLI(args[1:], stdout, stderr)
 	case "plan":
 		if len(args) != 2 {
 			return errors.New("usage: dfs-eval plan <manifest.json>")
@@ -56,6 +72,26 @@ func runWithDeps(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 		data, err := os.ReadFile(args[1])
 		if err != nil {
 			return fmt.Errorf("read manifest: %w", err)
+		}
+		var header struct {
+			Version string `json:"schema_version"`
+		}
+		if err := json.Unmarshal(data, &header); err != nil {
+			return err
+		}
+		if header.Version == "matrix/1" {
+			preview, err := core.PreviewMatrix(data)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(stdout).Encode(preview)
+		}
+		if header.Version == "eval/1" {
+			p, err := core.Parse(data)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(stdout).Encode(p)
 		}
 		m, err := manifest.ParseManifest(data)
 		if err != nil {
@@ -71,6 +107,9 @@ func runWithDeps(args []string, stdout, stderr io.Writer, deps cliDeps) error {
 	case "preflight":
 		return runPreflightCLI(args[1:], stdout, stderr, deps)
 	case "run":
+		if hasFlag(args[1:], "--store") {
+			return runVNextCLI(args[1:], stdout, stderr, deps)
+		}
 		return runExperimentCLI(args[1:], stdout, stderr, deps)
 	case "report":
 		if len(args) != 2 {
@@ -234,4 +273,146 @@ func runExperimentCLI(args []string, stdout, stderr io.Writer, deps cliDeps) err
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(summary)
+}
+
+func hasFlag(args []string, name string) bool {
+	for _, a := range args {
+		if a == name || strings.HasPrefix(a, name+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+func parseVNextPlan(data []byte) (core.Plan, error) {
+	var header struct {
+		Version string `json:"schema_version"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil {
+		return core.Plan{}, err
+	}
+	switch header.Version {
+	case "eval/1":
+		return core.Parse(data)
+	case "matrix/1":
+		prev, err := core.PreviewMatrix(data)
+		if err != nil {
+			return core.Plan{}, err
+		}
+		return prev.Plan, nil
+	default:
+		return core.Plan{}, fmt.Errorf("unsupported vNext plan schema_version %q", header.Version)
+	}
+}
+
+func runVNextCLI(args []string, stdout, stderr io.Writer, deps cliDeps) (err error) {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	storeDir := fs.String("store", "", "store directory")
+	runID := fs.String("run-id", "", "optional explicit run ID")
+	jobs := fs.Int("jobs", 1, "bounded concurrency (default 1)")
+	maxRetries := fs.Int("max-infra-retries", 0, "bounded retry limit for confirmed retryable infra errors")
+	maxTotal := fs.Int64("max-total-nano-usd", -1, "optional run-wide total budget limit in nanoUSD")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*storeDir) == "" || fs.NArg() != 1 {
+		return errors.New("usage: dfs-eval run --store <store-dir> [--run-id ID] [--jobs 1] [--max-infra-retries N] <plan.json>")
+	}
+	if deps.coordinatorBackend == nil {
+		return coordinator.ErrBackendUnconfigured
+	}
+	data, err := os.ReadFile(fs.Arg(0))
+	if err != nil {
+		return fmt.Errorf("read plan: %w", err)
+	}
+	plan, err := parseVNextPlan(data)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	s, err := store.OpenStore(ctx, *storeDir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+
+	opts := coordinator.Options{
+		Jobs:            *jobs,
+		MaxInfraRetries: *maxRetries,
+		KeyIssuer:       deps.coordinatorKeyIssuer,
+		Reconciler:      deps.coordinatorReconciler,
+	}
+	if *maxTotal >= 0 {
+		v := *maxTotal
+		opts.MaxTotalNanoUSD = &v
+	}
+	c := coordinator.New(s, deps.coordinatorBackend, opts)
+	var prog coordinator.Progress
+	if strings.TrimSpace(*runID) != "" {
+		prog, err = c.StartRun(ctx, plan, core.RunID(strings.TrimSpace(*runID)))
+	} else {
+		prog, err = c.StartRun(ctx, plan, "")
+	}
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(stdout).Encode(prog)
+}
+
+func resumeVNextCLI(args []string, stdout, stderr io.Writer, deps cliDeps) (err error) {
+	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	storeDir := fs.String("store", "", "store directory")
+	jobs := fs.Int("jobs", 1, "bounded concurrency (default 1)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*storeDir) == "" || fs.NArg() != 1 {
+		return errors.New("usage: dfs-eval resume --store <store-dir> [--jobs 1] <run-id>")
+	}
+	if deps.coordinatorBackend == nil {
+		return coordinator.ErrBackendUnconfigured
+	}
+	ctx := context.Background()
+	s, err := store.OpenStore(ctx, *storeDir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+
+	c := coordinator.New(s, deps.coordinatorBackend, coordinator.Options{
+		Jobs:       *jobs,
+		KeyIssuer:  deps.coordinatorKeyIssuer,
+		Reconciler: deps.coordinatorReconciler,
+	})
+	prog, err := c.Resume(ctx, core.RunID(fs.Arg(0)))
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(stdout).Encode(prog)
+}
+
+func statusVNextCLI(args []string, stdout, stderr io.Writer) (err error) {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	storeDir := fs.String("store", "", "store directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*storeDir) == "" || fs.NArg() != 1 {
+		return errors.New("usage: dfs-eval status --store <store-dir> <run-id>")
+	}
+	ctx := context.Background()
+	s, err := store.Inspect(ctx, *storeDir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+
+	prog, err := s.RunProgress(ctx, core.RunID(fs.Arg(0)))
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(stdout).Encode(prog)
 }
