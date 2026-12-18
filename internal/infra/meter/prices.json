@@ -1,0 +1,80 @@
+{
+  "claude-opus-4-6": {
+    "input_per_1m_nano_usd": 5000000000,
+    "output_per_1m_nano_usd": 25000000000,
+    "cache_read_per_1m_nano_usd": 500000000,
+    "cache_write_per_1m_nano_usd": 6250000000
+  },
+  "claude-sonnet-4-6": {
+    "input_per_1m_nano_usd": 3000000000,
+    "output_per_1m_nano_usd": 15000000000,
+    "cache_read_per_1m_nano_usd": 300000000,
+    "cache_write_per_1m_nano_usd": 3750000000
+  },
+  "claude-haiku-4-5": {
+    "input_per_1m_nano_usd": 1000000000,
+    "output_per_1m_nano_usd": 5000000000,
+    "cache_read_per_1m_nano_usd": 100000000,
+    "cache_write_per_1m_nano_usd": 1250000000
+  },
+  "gpt-4o": {
+    "input_per_1m_nano_usd": 2500000000,
+    "output_per_1m_nano_usd": 10000000000,
+    "cache_read_per_1m_nano_usd": 1250000000
+  },
+  "gpt-4o-mini": {
+    "input_per_1m_nano_usd": 150000000,
+    "output_per_1m_nano_usd": 600000000,
+    "cache_read_per_1m_nano_usd": 75000000
+  },
+  "gpt-4.1": {
+    "input_per_1m_nano_usd": 2000000000,
+    "output_per_1m_nano_usd": 8000000000,
+    "cache_read_per_1m_nano_usd": 500000000
+  },
+  "gpt-4.1-mini": {
+    "input_per_1m_nano_usd": 400000000,
+    "output_per_1m_nano_usd": 1600000000,
+    "cache_read_per_1m_nano_usd": 100000000
+  },
+  "o3": {
+    "input_per_1m_nano_usd": 2000000000,
+    "output_per_1m_nano_usd": 8000000000,
+    "cache_read_per_1m_nano_usd": 500000000
+  },
+  "o4-mini": {
+    "input_per_1m_nano_usd": 1100000000,
+    "output_per_1m_nano_usd": 4400000000,
+    "cache_read_per_1m_nano_usd": 275000000
+  },
+  "gpt-5": {
+    "input_per_1m_nano_usd": 1250000000,
+    "output_per_1m_nano_usd": 10000000000,
+    "cache_read_per_1m_nano_usd": 125000000
+  },
+  "gpt-5-mini": {
+    "input_per_1m_nano_usd": 250000000,
+    "output_per_1m_nano_usd": 2000000000,
+    "cache_read_per_1m_nano_usd": 25000000
+  },
+  "gemini-2.5-pro": {
+    "input_per_1m_nano_usd": 1250000000,
+    "output_per_1m_nano_usd": 10000000000,
+    "cache_read_per_1m_nano_usd": 312500000
+  },
+  "gemini-2.5-flash": {
+    "input_per_1m_nano_usd": 300000000,
+    "output_per_1m_nano_usd": 2500000000,
+    "cache_read_per_1m_nano_usd": 75000000
+  },
+  "deepseek-chat": {
+    "input_per_1m_nano_usd": 270000000,
+    "output_per_1m_nano_usd": 1100000000,
+    "cache_read_per_1m_nano_usd": 70000000
+  },
+  "deepseek-reasoner": {
+    "input_per_1m_nano_usd": 550000000,
+    "output_per_1m_nano_usd": 2190000000,
+    "cache_read_per_1m_nano_usd": 140000000
+  }
+}
