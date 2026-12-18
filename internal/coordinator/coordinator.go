@@ -137,7 +137,9 @@ func (c *Coordinator) validateConfig() (int, error) {
 	}
 	if jobs > 1 {
 		if guard, ok := c.backend.(interface{ LiveConcurrencyErr() error }); ok {
-			return 0, errors.Join(ErrConcurrencyNotOpened, guard.LiveConcurrencyErr())
+			if err := guard.LiveConcurrencyErr(); err != nil {
+				return 0, errors.Join(ErrConcurrencyNotOpened, err)
+			}
 		}
 	}
 	if c.opts.BackendLimit < 0 {
@@ -366,7 +368,9 @@ func (c *Coordinator) Schedule(ctx context.Context, id core.RunID, limits Limits
 	}
 	if effectiveJobs > 1 {
 		if guard, ok := c.backend.(interface{ LiveConcurrencyErr() error }); ok {
-			return Progress{}, errors.Join(ErrConcurrencyNotOpened, guard.LiveConcurrencyErr())
+			if err := guard.LiveConcurrencyErr(); err != nil {
+				return Progress{}, errors.Join(ErrConcurrencyNotOpened, err)
+			}
 		}
 	}
 	backendLimit := limits.BackendLimit

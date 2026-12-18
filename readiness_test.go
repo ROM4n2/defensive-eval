@@ -12,8 +12,6 @@ import (
 	"dfs-eval/internal/coordinator"
 	"dfs-eval/internal/core"
 	"dfs-eval/internal/domain"
-	"dfs-eval/internal/manifest"
-	"dfs-eval/internal/preflight"
 	"dfs-eval/internal/readiness"
 	"dfs-eval/internal/store"
 )
@@ -286,10 +284,6 @@ func TestCLIReleaseReadiness(t *testing.T) {
 		if err := run([]string{"readiness", "--snapshot", snapPath, "--policy", typoPol}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
 			t.Fatal("unknown field in policy.json must fail closed")
 		}
-
-		// Explicit version/entrypoint selection preserved: legacy preflight/run do not auto-switch!
-		_ = manifest.GroupA
-		_ = preflight.Report{}
 	})
 
 	t.Run("real_store_and_coordinator_heterogeneous_runs_keep_simulated_closed", func(t *testing.T) {

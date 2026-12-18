@@ -19,9 +19,9 @@ import (
 	"dfs-eval/internal/coordinator"
 	"dfs-eval/internal/core"
 	"dfs-eval/internal/domain"
+	"dfs-eval/internal/evalproc"
+	"dfs-eval/internal/gateway"
 	"dfs-eval/internal/harbor"
-	"dfs-eval/internal/preflight"
-	"dfs-eval/internal/runner"
 	"dfs-eval/internal/store"
 	_ "modernc.org/sqlite"
 )
@@ -542,15 +542,15 @@ type fakeHarborCLIStub struct {
 	emitTimeout atomic.Bool
 }
 
-func (f *fakeHarborCLIStub) Run(_ context.Context, _ string, _ []string, name string, args ...string) (preflight.CommandResult, error) {
+func (f *fakeHarborCLIStub) Run(_ context.Context, _ string, _ []string, name string, args ...string) (gateway.CommandResult, error) {
 	if name == "harbor" && len(args) > 0 && args[0] == "--version" {
-		return preflight.CommandResult{Stdout: "0.28.0\n"}, nil
+		return gateway.CommandResult{Stdout: "0.28.0\n"}, nil
 	}
 	if name == "docker" && len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
-		return preflight.CommandResult{Stdout: "sha256:img\n"}, nil
+		return gateway.CommandResult{Stdout: "sha256:img\n"}, nil
 	}
 	if name == "docker" && len(args) > 0 && (args[0] == "rm" || args[0] == "ps") {
-		return preflight.CommandResult{}, nil
+		return gateway.CommandResult{}, nil
 	}
 	if name == "harbor" && len(args) >= 2 && args[0] == "trial" && args[1] == "start" {
 		var trialsDir, taskDir string
@@ -566,7 +566,7 @@ func (f *fakeHarborCLIStub) Run(_ context.Context, _ string, _ []string, name st
 			trialOut := filepath.Join(trialsDir, "trial-timeout")
 			_ = os.MkdirAll(trialOut, 0o755)
 			_ = os.WriteFile(filepath.Join(trialOut, "result.json"), []byte(`{"exception_info":{"exception_type":"AgentTimeoutError"}}`), 0o600)
-			return preflight.CommandResult{ExitCode: 0}, nil
+			return gateway.CommandResult{ExitCode: 0}, nil
 		}
 		if gwRaw, err := os.ReadFile(filepath.Join(taskDir, "agent_input", "probe_env.json")); err == nil {
 			var gwCfg struct {
@@ -585,10 +585,10 @@ func (f *fakeHarborCLIStub) Run(_ context.Context, _ string, _ []string, name st
 		trialOut := filepath.Join(trialsDir, "trial-1")
 		_ = os.MkdirAll(filepath.Join(trialOut, "agent", "out"), 0o755)
 		_ = os.MkdirAll(filepath.Join(trialOut, "verifier"), 0o755)
-		capsB, _ := json.Marshal(runner.Capabilities{Protocol: "eval-process/1", Inputs: []string{"state/1"}, Outputs: []string{"state/1.out"}})
+		capsB, _ := json.Marshal(evalproc.Capabilities{Protocol: "eval-process/1", Inputs: []string{"state/1"}, Outputs: []string{"state/1.out"}})
 		_ = os.WriteFile(filepath.Join(trialOut, "agent", "describe.json"), capsB, 0o600)
 		reqBytes, _ := os.ReadFile(filepath.Join(taskDir, "agent_input", "request.json"))
-		var req runner.Request
+		var req evalproc.Request
 		_ = json.Unmarshal(reqBytes, &req)
 		resB, _ := json.Marshal(map[string]any{
 			"protocol": "eval-process/1", "attempt": req.Attempt, "outcome": "completed",
@@ -624,9 +624,9 @@ func (f *fakeHarborCLIStub) Run(_ context.Context, _ string, _ []string, name st
 			"actual":                actual,
 		})
 		_ = os.WriteFile(filepath.Join(trialOut, "verifier", "verifier_result.json"), verB, 0o600)
-		return preflight.CommandResult{Stdout: "ok"}, nil
+		return gateway.CommandResult{Stdout: "ok"}, nil
 	}
-	return preflight.CommandResult{}, nil
+	return gateway.CommandResult{}, nil
 }
 
 func probeWithStub(t *testing.T, p core.Plan) (*harbor.Harbor, harbor.Admission, error) {

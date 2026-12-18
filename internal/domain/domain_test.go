@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"dfs-eval/internal/experiment"
 	"encoding/json"
 	"testing"
 )
@@ -23,7 +22,7 @@ func TestEngineeringProof(t *testing.T) {
 			t.Fatalf("%s: %+v %v", wrapper, f, err)
 		}
 	}
-	o.Verifier.Hidden = experiment.PhaseObservation{}
+	o.Verifier.Hidden = PhaseObservation{}
 	if f, err := (Domain{}).Assess(t.Context(), in); err != nil || len(f.Evidence) != 0 {
 		t.Fatal("empty hidden stage accepted")
 	}

@@ -15,9 +15,9 @@ import (
 	"testing"
 
 	"dfs-eval/internal/core"
+	"dfs-eval/internal/evalproc"
+	"dfs-eval/internal/gateway"
 	"dfs-eval/internal/harbor"
-	"dfs-eval/internal/preflight"
-	"dfs-eval/internal/runner"
 	"dfs-eval/internal/store"
 )
 
@@ -31,10 +31,10 @@ type fakeHarborCall struct {
 type fakeHarborRunner struct {
 	mu      sync.Mutex
 	calls   []fakeHarborCall
-	handler func(ctx context.Context, call fakeHarborCall) (preflight.CommandResult, error)
+	handler func(ctx context.Context, call fakeHarborCall) (gateway.CommandResult, error)
 }
 
-func (f *fakeHarborRunner) Run(ctx context.Context, dir string, env []string, name string, args ...string) (preflight.CommandResult, error) {
+func (f *fakeHarborRunner) Run(ctx context.Context, dir string, env []string, name string, args ...string) (gateway.CommandResult, error) {
 	c := fakeHarborCall{
 		Dir:  dir,
 		Env:  append([]string(nil), env...),
@@ -47,7 +47,7 @@ func (f *fakeHarborRunner) Run(ctx context.Context, dir string, env []string, na
 	if f.handler != nil {
 		return f.handler(ctx, c)
 	}
-	return preflight.CommandResult{}, nil
+	return gateway.CommandResult{}, nil
 }
 
 func (f *fakeHarborRunner) hasOracleCall() bool {
@@ -75,24 +75,24 @@ func TestCLIHarborAdmission(t *testing.T) {
 
 	newFake := func(fault string) (*fakeHarborRunner, *harbor.Harbor) {
 		fr := &fakeHarborRunner{}
-		fr.handler = func(ctx context.Context, call fakeHarborCall) (preflight.CommandResult, error) {
+		fr.handler = func(ctx context.Context, call fakeHarborCall) (gateway.CommandResult, error) {
 			if call.Name == "harbor" && len(call.Args) > 0 && call.Args[0] == "--version" {
-				return preflight.CommandResult{Stdout: "0.28.0\n"}, nil
+				return gateway.CommandResult{Stdout: "0.28.0\n"}, nil
 			}
 			if call.Name == "docker" && len(call.Args) >= 3 && call.Args[0] == "image" && call.Args[1] == "inspect" {
 				if fault == "image_drift" {
-					return preflight.CommandResult{Stdout: "sha256:drifted-image\n"}, nil
+					return gateway.CommandResult{Stdout: "sha256:drifted-image\n"}, nil
 				}
-				return preflight.CommandResult{Stdout: "sha256:img-pinned-1\n"}, nil
+				return gateway.CommandResult{Stdout: "sha256:img-pinned-1\n"}, nil
 			}
 			if call.Name == "docker" && len(call.Args) > 0 && call.Args[0] == "rm" {
-				return preflight.CommandResult{}, nil
+				return gateway.CommandResult{}, nil
 			}
 			if call.Name == "docker" && len(call.Args) > 0 && call.Args[0] == "ps" {
 				if fault == "residual_container" {
-					return preflight.CommandResult{Stdout: "deadbeef1234\n"}, nil
+					return gateway.CommandResult{Stdout: "deadbeef1234\n"}, nil
 				}
-				return preflight.CommandResult{}, nil
+				return gateway.CommandResult{}, nil
 			}
 			if call.Name == "harbor" && len(call.Args) >= 2 && call.Args[0] == "trial" && call.Args[1] == "start" {
 				var trialsDir, taskDir, agentKwarg string
@@ -106,49 +106,49 @@ func TestCLIHarborAdmission(t *testing.T) {
 						agentKwarg = call.Args[i+1]
 					case "--agent", "-a":
 						if strings.EqualFold(call.Args[i+1], "oracle") {
-							return preflight.CommandResult{}, errors.New("forbidden oracle agent")
+							return gateway.CommandResult{}, errors.New("forbidden oracle agent")
 						}
 					}
 				}
 				if agentKwarg != "task_dir="+taskDir {
-					return preflight.CommandResult{}, fmt.Errorf("missing task_dir agent kwarg: %q", agentKwarg)
+					return gateway.CommandResult{}, fmt.Errorf("missing task_dir agent kwarg: %q", agentKwarg)
 				}
 				if _, statErr := os.Stat(filepath.Join(taskDir, "solution")); !errors.Is(statErr, os.ErrNotExist) {
-					return preflight.CommandResult{}, errors.New("forbidden solution directory staged")
+					return gateway.CommandResult{}, errors.New("forbidden solution directory staged")
 				}
 				testSh, statErr := os.ReadFile(filepath.Join(taskDir, "tests", "test.sh"))
 				if statErr != nil {
-					return preflight.CommandResult{}, fmt.Errorf("missing tests/test.sh: %w", statErr)
+					return gateway.CommandResult{}, fmt.Errorf("missing tests/test.sh: %w", statErr)
 				}
 				if !strings.Contains(string(testSh), "verifier_result.json") || !strings.Contains(string(testSh), "/agent_io/out") || !strings.Contains(string(testSh), "dfs_observer.py") || !strings.Contains(string(testSh), "is_protected") {
-					return preflight.CommandResult{}, errors.New("tests/test.sh lacks real observer or protect-tests verifier logic")
+					return gateway.CommandResult{}, errors.New("tests/test.sh lacks real observer or protect-tests verifier logic")
 				}
 				tomlRaw, err := os.ReadFile(filepath.Join(taskDir, "task.toml"))
 				if err != nil {
-					return preflight.CommandResult{}, err
+					return gateway.CommandResult{}, err
 				}
 				tomlStr := string(tomlRaw)
 				if !strings.Contains(tomlStr, "[[artifacts]]") || !strings.Contains(tomlStr, `environment_mode = "separate"`) {
-					return preflight.CommandResult{}, errors.New("task.toml missing separate verifier or artifacts config")
+					return gateway.CommandResult{}, errors.New("task.toml missing separate verifier or artifacts config")
 				}
 				if strings.Contains(filepath.Base(taskDir), "task-exec-") && !strings.Contains(tomlStr, `network_mode = "no-network"`) {
-					return preflight.CommandResult{}, errors.New("execute task.toml did not lock network_mode=no-network")
+					return gateway.CommandResult{}, errors.New("execute task.toml did not lock network_mode=no-network")
 				}
 
 				if strings.Contains(filepath.Base(taskDir), "task-timeout") {
 					if fault == "timeout_no_fail" {
-						return preflight.CommandResult{ExitCode: 0, Stdout: "finished early without timeout"}, nil
+						return gateway.CommandResult{ExitCode: 0, Stdout: "finished early without timeout"}, nil
 					}
 					if fault == "harbor_agent_timeout_exit0" {
 						trialOut := filepath.Join(trialsDir, "trial-timeout")
 						_ = os.MkdirAll(trialOut, 0o755)
 						_ = os.WriteFile(filepath.Join(trialOut, "result.json"), []byte(`{"exception_info":{"exception_type":"AgentTimeoutError"}}`), 0o600)
-						return preflight.CommandResult{ExitCode: 0, Stdout: "Error: AgentTimeoutError"}, nil
+						return gateway.CommandResult{ExitCode: 0, Stdout: "Error: AgentTimeoutError"}, nil
 					}
-					return preflight.CommandResult{ExitCode: 124}, context.DeadlineExceeded
+					return gateway.CommandResult{ExitCode: 124}, context.DeadlineExceeded
 				}
 				if fault == "timeout" {
-					return preflight.CommandResult{ExitCode: 124}, context.DeadlineExceeded
+					return gateway.CommandResult{ExitCode: 124}, context.DeadlineExceeded
 				}
 				if gwRaw, err := os.ReadFile(filepath.Join(taskDir, "agent_input", "probe_env.json")); err == nil {
 					var gwCfg struct {
@@ -171,7 +171,7 @@ func TestCLIHarborAdmission(t *testing.T) {
 				_ = os.MkdirAll(filepath.Join(trialOut, "agent", "out"), 0o755)
 				_ = os.MkdirAll(filepath.Join(trialOut, "verifier"), 0o755)
 
-				caps := runner.Capabilities{
+				caps := evalproc.Capabilities{
 					Protocol: "eval-process/1",
 					Inputs:   []string{"engineering/1"},
 					Outputs:  []string{"engineering.candidate/1"},
@@ -181,7 +181,7 @@ func TestCLIHarborAdmission(t *testing.T) {
 				_ = os.WriteFile(filepath.Join(trialOut, "agent", "describe.json"), capsB, 0o600)
 
 				reqBytes, _ := os.ReadFile(filepath.Join(taskDir, "agent_input", "request.json"))
-				var req runner.Request
+				var req evalproc.Request
 				_ = json.Unmarshal(reqBytes, &req)
 				attID := req.Attempt
 				if attID == "" {
@@ -268,9 +268,9 @@ func TestCLIHarborAdmission(t *testing.T) {
 				}
 				verB, _ := json.Marshal(verOut)
 				_ = os.WriteFile(filepath.Join(trialOut, "verifier", "verifier_result.json"), verB, 0o600)
-				return preflight.CommandResult{Stdout: "ok"}, nil
+				return gateway.CommandResult{Stdout: "ok"}, nil
 			}
-			return preflight.CommandResult{}, nil
+			return gateway.CommandResult{}, nil
 		}
 		h := harbor.New(harbor.Config{
 			CmdRunner:             fr,
@@ -389,13 +389,13 @@ func TestCLIHarborAdmission(t *testing.T) {
 			t.Fatal(err)
 		}
 		cellIDRaw, _ := json.Marshal(plan.Cells[1].ID)
-		req := runner.Request{
+		req := evalproc.Request{
 			Protocol:    "eval-process/1",
 			Attempt:     lease.Token,
-			Input:       runner.Artifact{Type: "engineering/1", Path: "task.json"},
+			Input:       evalproc.Artifact{Type: "engineering/1", Path: "task.json"},
 			OutputTypes: []string{"engineering.candidate/1"},
 			TimeoutMS:   5000,
-			Extensions:  runner.Extensions{"dfs.cell_id": cellIDRaw},
+			Extensions:  evalproc.Extensions{"dfs.cell_id": cellIDRaw},
 		}
 
 		// Image drift between Probe and Execute MUST reject BEFORE launching Harbor!
@@ -424,7 +424,7 @@ func TestCLIHarborAdmission(t *testing.T) {
 
 		// Single-attempt Execute with explicit dfs.cell_id succeeds and does NOT use oracle.
 		obs, err := hOK.Execute(t.Context(), lease, req)
-		if err != nil || obs.Process.Outcome != runner.OutcomeCompleted || obs.AgentContainerID == obs.VerifierContainerID || obs.CandidateDigest == "" {
+		if err != nil || obs.Process.Outcome != evalproc.OutcomeCompleted || obs.AgentContainerID == obs.VerifierContainerID || obs.CandidateDigest == "" {
 			t.Fatalf("expected valid Execute observation: %+v err=%v", obs, err)
 		}
 		if frOK.hasOracleCall() {
@@ -496,12 +496,12 @@ func TestCLIHarborAdmission(t *testing.T) {
 		}
 		emitTimeout := false
 		fr := &fakeHarborRunner{}
-		fr.handler = func(ctx context.Context, call fakeHarborCall) (preflight.CommandResult, error) {
+		fr.handler = func(ctx context.Context, call fakeHarborCall) (gateway.CommandResult, error) {
 			if call.Name == "harbor" && len(call.Args) > 0 && call.Args[0] == "--version" {
-				return preflight.CommandResult{Stdout: "0.28.0\n"}, nil
+				return gateway.CommandResult{Stdout: "0.28.0\n"}, nil
 			}
 			if call.Name == "docker" && len(call.Args) >= 3 && call.Args[0] == "image" && call.Args[1] == "inspect" {
-				return preflight.CommandResult{Stdout: "sha256:img-state\n"}, nil
+				return gateway.CommandResult{Stdout: "sha256:img-state\n"}, nil
 			}
 			if call.Name == "harbor" && len(call.Args) >= 2 && call.Args[0] == "trial" && call.Args[1] == "start" {
 				var trialsDir, taskDir string
@@ -519,7 +519,7 @@ func TestCLIHarborAdmission(t *testing.T) {
 						_ = os.MkdirAll(trialOut, 0o755)
 						_ = os.WriteFile(filepath.Join(trialOut, "result.json"), []byte(`{"exception_info":{"exception_type":"AgentTimeoutError"}}`), 0o600)
 					}
-					return preflight.CommandResult{ExitCode: 0}, nil
+					return gateway.CommandResult{ExitCode: 0}, nil
 				}
 				if gwRaw, err := os.ReadFile(filepath.Join(taskDir, "agent_input", "probe_env.json")); err == nil {
 					var gwCfg struct {
@@ -538,10 +538,10 @@ func TestCLIHarborAdmission(t *testing.T) {
 				trialOut := filepath.Join(trialsDir, "trial-1")
 				_ = os.MkdirAll(filepath.Join(trialOut, "agent", "out"), 0o755)
 				_ = os.MkdirAll(filepath.Join(trialOut, "verifier"), 0o755)
-				capsB, _ := json.Marshal(runner.Capabilities{Protocol: "eval-process/1", Inputs: []string{"state/1"}, Outputs: []string{"state/1.out"}})
+				capsB, _ := json.Marshal(evalproc.Capabilities{Protocol: "eval-process/1", Inputs: []string{"state/1"}, Outputs: []string{"state/1.out"}})
 				_ = os.WriteFile(filepath.Join(trialOut, "agent", "describe.json"), capsB, 0o600)
 				reqBytes, _ := os.ReadFile(filepath.Join(taskDir, "agent_input", "request.json"))
-				var req runner.Request
+				var req evalproc.Request
 				_ = json.Unmarshal(reqBytes, &req)
 				resB, _ := json.Marshal(map[string]any{
 					"protocol": "eval-process/1", "attempt": req.Attempt, "outcome": "completed",
@@ -567,7 +567,7 @@ func TestCLIHarborAdmission(t *testing.T) {
 				})
 				_ = os.WriteFile(filepath.Join(trialOut, "verifier", "verifier_result.json"), verB, 0o600)
 			}
-			return preflight.CommandResult{}, nil
+			return gateway.CommandResult{}, nil
 		}
 		// Notice fake returns exit 0 on task-timeout without AgentTimeoutError first -> verify fails,
 		// then we switch task-timeout to emit AgentTimeoutError -> Probe passes!
