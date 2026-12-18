@@ -22,14 +22,15 @@ import (
 )
 
 type cliDeps struct {
-	preflightAdapter      preflight.Adapter
-	newLiveAdapter        func(preflight.LiveConfig) (preflight.Adapter, io.Closer, error)
-	trialBackend          experiment.TrialBackend
-	keyIssuer             experiment.GatewayKeyIssuer
-	coordinatorBackend    coordinator.Backend
-	coordinatorKeyIssuer  coordinator.KeyIssuer
-	coordinatorReconciler coordinator.Reconciler
-	harborCmdRunner       preflight.CommandRunner
+	preflightAdapter        preflight.Adapter
+	newLiveAdapter          func(preflight.LiveConfig) (preflight.Adapter, io.Closer, error)
+	trialBackend            experiment.TrialBackend
+	keyIssuer               experiment.GatewayKeyIssuer
+	coordinatorBackend      coordinator.Backend
+	coordinatorKeyIssuer    coordinator.KeyIssuer
+	coordinatorReconciler   coordinator.Reconciler
+	harborCmdRunner         preflight.CommandRunner
+	allowConcurrentSchedule bool
 }
 
 func defaultLiveAdapterFactory(cfg preflight.LiveConfig) (preflight.Adapter, io.Closer, error) {
@@ -390,6 +391,9 @@ func runVNextCLI(args []string, stdout, stderr io.Writer, deps cliDeps) (err err
 	if backend == nil {
 		return coordinator.ErrBackendUnconfigured
 	}
+	if *jobs > 1 && (!deps.allowConcurrentSchedule || strings.TrimSpace(*admissionPath) != "") {
+		return fmt.Errorf("%w: jobs=%d requires M14 readiness verification before enabling concurrent CLI runs", coordinator.ErrConcurrencyNotOpened, *jobs)
+	}
 	ctx := context.Background()
 	s, err := store.OpenStore(ctx, *storeDir)
 	if err != nil {
@@ -431,6 +435,9 @@ func resumeVNextCLI(args []string, stdout, stderr io.Writer, deps cliDeps) (err 
 	}
 	if strings.TrimSpace(*storeDir) == "" || fs.NArg() != 1 {
 		return errors.New("usage: dfs-eval resume --store <store-dir> [--admission FILE] [--jobs 1] <run-id>")
+	}
+	if *jobs > 1 && (!deps.allowConcurrentSchedule || strings.TrimSpace(*admissionPath) != "") {
+		return fmt.Errorf("%w: jobs=%d requires M14 readiness verification before enabling concurrent CLI runs", coordinator.ErrConcurrencyNotOpened, *jobs)
 	}
 	ctx := context.Background()
 	s, err := store.OpenStore(ctx, *storeDir)
@@ -502,6 +509,9 @@ func statusVNextCLI(args []string, stdout, stderr io.Writer) (err error) {
 
 	prog, err := s.RunProgress(ctx, core.RunID(fs.Arg(0)))
 	if err != nil {
+		return err
+	}
+	if err := coordinator.SummarizeProgress(&prog); err != nil {
 		return err
 	}
 	return json.NewEncoder(stdout).Encode(prog)

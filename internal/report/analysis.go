@@ -15,6 +15,7 @@ type SubjectSummary struct {
 type Analysis struct {
 	Decisions []core.Decision
 	Systems   map[string]SubjectSummary
+	Rate      *float64
 }
 type tally struct{ n, wins int }
 
@@ -49,6 +50,8 @@ func Analyze(rows []core.Decision) (Analysis, error) {
 			return Analysis{}, err
 		}
 	}
+	var cellSum float64
+	var cellCount int
 	for system, byTask := range tasks {
 		s := SubjectSummary{Totals: totals[system]}
 		var rate, stability float64
@@ -59,7 +62,10 @@ func Analyze(rows []core.Decision) (Analysis, error) {
 				continue
 			}
 			valid++
-			rate += float64(t.wins) / float64(t.n)
+			cellRate := float64(t.wins) / float64(t.n)
+			rate += cellRate
+			cellSum += cellRate
+			cellCount++
 			if t.n >= 2 {
 				stable++
 				stability += float64(t.wins) * float64(t.wins-1) / (float64(t.n) * float64(t.n-1))
@@ -74,6 +80,10 @@ func Analyze(rows []core.Decision) (Analysis, error) {
 			s.Stability = &stability
 		}
 		a.Systems[system] = s
+	}
+	if cellCount > 0 {
+		overall := cellSum / float64(cellCount)
+		a.Rate = &overall
 	}
 	return a, nil
 }

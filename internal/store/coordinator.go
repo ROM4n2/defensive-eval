@@ -16,8 +16,15 @@ var (
 	ErrRunBudgetExhausted = errors.New("run budget exhausted")
 	ErrAccountBusy        = errors.New("account capacity busy")
 	ErrAccountFrozen      = errors.New("account has unreclaimed frozen reservation")
+	ErrBackendBusy        = errors.New("backend capacity busy")
 	ErrChargeConflicted   = errors.New("conflicting charge observation")
 )
+
+type ClaimConstraints struct {
+	Account      string
+	AccountLimit int // <= 0 inherits run_policies.account_limit
+	BackendLimit int // <= 0 disables per-run backend cap check (compatibility for 3-arg ClaimAttempt)
+}
 
 type RunPolicy struct {
 	MaxTotalNanoUSD *int64
@@ -97,8 +104,18 @@ type RunProgress struct {
 	UnknownCost          int             `json:"unknown_cost"`
 	QuarantinedConflicts int             `json:"quarantined_conflicts"`
 	ExecutedThisRun      int             `json:"executed_this_run"`
-	ExcludedReasons      []string        `json:"excluded_reasons,omitempty"`
-	Decisions            []core.Decision `json:"decisions,omitempty"`
+	ExcludedReasons       []string           `json:"excluded_reasons,omitempty"`
+	Decisions             []core.Decision    `json:"decisions,omitempty"`
+	Jobs                  int                `json:"jobs,omitempty"`
+	DispatchOrder         []string           `json:"dispatch_order,omitempty"`
+	WaitReasons           map[string]int     `json:"wait_reasons,omitempty"`
+	WallClockMS           int64              `json:"wall_clock_ms,omitempty"`
+	MaxConcurrentObserved int                `json:"max_concurrent_observed,omitempty"`
+	SuccessCount          int                `json:"success_count,omitempty"`
+	EvidenceCount         int                `json:"evidence_count,omitempty"`
+	EvidenceCoverage      *float64           `json:"evidence_coverage,omitempty"`
+	SuccessRate           *float64           `json:"success_rate,omitempty"`
+	SystemRates           map[string]float64 `json:"system_rates,omitempty"`
 }
 
 func recordEvent(ctx context.Context, tx *sql.Tx, runID core.RunID, trialID, attemptToken, kind string, payload []byte) error {
@@ -180,20 +197,22 @@ func (s Store) LoadRun(ctx context.Context, id core.RunID) (RunRecord, error) {
 	if err != nil {
 		return rec, err
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var ts TrialSnapshot
 		if err := rows.Scan(&ts.ID, &ts.CellID, &ts.Repeat, &ts.State, &ts.Reason); err != nil {
+			_ = rows.Close()
 			return rec, err
 		}
 		c, ok := cells[ts.CellID]
 		if !ok {
+			_ = rows.Close()
 			return rec, errors.New("trial references unknown cell")
 		}
 		ts.Cell = c
 		rec.Trials = append(rec.Trials, ts)
 	}
-	if err := rows.Err(); err != nil {
+	rowsErr := rows.Err()
+	if err := errors.Join(rowsErr, rows.Close()); err != nil {
 		return rec, err
 	}
 	for i := range rec.Trials {
@@ -229,33 +248,38 @@ func (s Store) loadLatestAttempt(ctx context.Context, runID core.RunID, trialID 
 	if err != nil {
 		return a, false, err
 	}
-	defer actRows.Close()
 	for actRows.Next() {
 		var act ActionSnapshot
 		if err := actRows.Scan(&act.ActionID, &act.Kind, &act.State, &act.ExternalRef, &act.Payload); err != nil {
+			_ = actRows.Close()
 			return a, false, err
 		}
 		a.Actions = append(a.Actions, act)
 	}
-	if err := actRows.Err(); err != nil {
+	if err := errors.Join(actRows.Err(), actRows.Close()); err != nil {
 		return a, false, err
 	}
 	chgRows, err := s.db.QueryContext(ctx, `SELECT attempt, local_request_id, upstream_id, source, cost, state, raw FROM charges WHERE attempt=? ORDER BY local_request_id`, a.Token)
 	if err != nil {
 		return a, false, err
 	}
-	defer chgRows.Close()
 	for chgRows.Next() {
 		var c ChargeRecord
 		if err := chgRows.Scan(&c.AttemptToken, &c.LocalRequestID, &c.UpstreamID, &c.Source, &c.Cost, &c.State, &c.Raw); err != nil {
+			_ = chgRows.Close()
 			return a, false, err
 		}
 		a.Charges = append(a.Charges, c)
 	}
-	return a, true, chgRows.Err()
+	return a, true, errors.Join(chgRows.Err(), chgRows.Close())
 }
 
 func (s Store) ClaimAttempt(ctx context.Context, req ClaimRequest, account string) (Lease, error) {
+	return s.ClaimAttemptWithLimits(ctx, req, ClaimConstraints{Account: account})
+}
+
+func (s Store) ClaimAttemptWithLimits(ctx context.Context, req ClaimRequest, c ClaimConstraints) (Lease, error) {
+	account := c.Account
 	if account == "" {
 		account = "default"
 	}
@@ -263,12 +287,13 @@ func (s Store) ClaimAttempt(ctx context.Context, req ClaimRequest, account strin
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		var rawPlan []byte
 		var cellID, runStatus string
+		var trialRepeat int
 		var maxTotal *int64
 		var accountLimit int
-		err := tx.QueryRowContext(ctx, `SELECT p.definition, t.cell, rp.max_total_nano_usd, rp.account_limit, rp.status
+		err := tx.QueryRowContext(ctx, `SELECT p.definition, t.cell, t.repeat, rp.max_total_nano_usd, rp.account_limit, rp.status
  FROM trials t JOIN runs r ON t.run=r.id JOIN plans p ON r.plan=p.id JOIN run_policies rp ON rp.run=r.id
  WHERE t.id=? AND r.id=?`, req.TrialID, string(req.RunID)).
-			Scan(&rawPlan, &cellID, &maxTotal, &accountLimit, &runStatus)
+			Scan(&rawPlan, &cellID, &trialRepeat, &maxTotal, &accountLimit, &runStatus)
 		if err != nil {
 			return err
 		}
@@ -280,9 +305,9 @@ func (s Store) ClaimAttempt(ctx context.Context, req ClaimRequest, account strin
 			return err
 		}
 		var amount int64 = -1
-		for _, c := range plan.Cells {
-			if c.ID == cellID {
-				n, pErr := strconv.ParseInt(c.Spec.Binding.MaxNanoUSD, 10, 64)
+		for _, cell := range plan.Cells {
+			if cell.ID == cellID {
+				n, pErr := strconv.ParseInt(cell.Spec.Binding.MaxNanoUSD, 10, 64)
 				if pErr != nil {
 					return pErr
 				}
@@ -294,6 +319,22 @@ func (s Store) ClaimAttempt(ctx context.Context, req ClaimRequest, account strin
 			return errors.New("unknown cell budget")
 		}
 
+		if c.BackendLimit > 0 {
+			var globalHeld int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM reservations WHERE run=? AND state='held'`, string(req.RunID)).Scan(&globalHeld); err != nil {
+				return err
+			}
+			if globalHeld >= c.BackendLimit {
+				return ErrBackendBusy
+			}
+		}
+
+		if c.AccountLimit > 0 {
+			accountLimit = c.AccountLimit
+		}
+		if accountLimit <= 0 {
+			accountLimit = 1
+		}
 		// Check account slot / frozen unreclaimed resource atomically.
 		var frozenCount, activeCount int
 		if err := tx.QueryRowContext(ctx, `SELECT
@@ -333,7 +374,7 @@ func (s Store) ClaimAttempt(ctx context.Context, req ClaimRequest, account strin
 		if _, err := tx.ExecContext(ctx, "INSERT INTO reservations(token,run,account,amount,state) VALUES(?,?,?,?,'held')", l.Token, string(req.RunID), account, amount); err != nil {
 			return err
 		}
-		ev, _ := json.Marshal(map[string]any{"account": account, "amount": amount, "number": l.Number})
+		ev, _ := json.Marshal(map[string]any{"account": account, "amount": amount, "number": l.Number, "cell": cellID, "repeat": trialRepeat})
 		return recordEvent(ctx, tx, req.RunID, req.TrialID, l.Token, "trial_claimed", ev)
 	})
 	if err != nil {
@@ -604,14 +645,28 @@ func (s Store) MarkTrialCancelled(ctx context.Context, l Lease, cost, duration *
 
 func (s Store) CancelRun(ctx context.Context, id core.RunID, reason string) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		if err := change(ctx, tx, "UPDATE run_policies SET status='cancelled' WHERE run=? AND status IN ('active','cancelled')", string(id)); err != nil {
+		var prevStatus string
+		if err := tx.QueryRowContext(ctx, "SELECT status FROM run_policies WHERE run=?", string(id)).Scan(&prevStatus); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE trials SET state='cancelled', reason=? WHERE run=? AND state='ready'", reason, string(id)); err != nil {
+		if prevStatus != "active" && prevStatus != "cancelled" {
+			return errors.New("unexpected row count")
+		}
+		if prevStatus == "active" {
+			if err := change(ctx, tx, "UPDATE run_policies SET status='cancelled' WHERE run=? AND status='active'", string(id)); err != nil {
+				return err
+			}
+		}
+		tRes, err := tx.ExecContext(ctx, "UPDATE trials SET state='cancelled', reason=? WHERE run=? AND state='ready'", reason, string(id))
+		if err != nil {
 			return err
 		}
-		ev, _ := json.Marshal(map[string]any{"reason": reason})
-		return recordEvent(ctx, tx, id, "", "", "run_cancelled", ev)
+		tChanged, _ := tRes.RowsAffected()
+		if prevStatus == "active" || tChanged > 0 {
+			ev, _ := json.Marshal(map[string]any{"reason": reason})
+			return recordEvent(ctx, tx, id, "", "", "run_cancelled", ev)
+		}
+		return nil
 	})
 }
 
@@ -625,18 +680,18 @@ func (s Store) SetRunDone(ctx context.Context, id core.RunID) error {
 
 func (s Store) RunProgress(ctx context.Context, id core.RunID) (RunProgress, error) {
 	p := RunProgress{RunID: id}
-	if err := s.db.QueryRowContext(ctx, `SELECT r.plan, rp.status FROM runs r JOIN run_policies rp ON rp.run=r.id WHERE r.id=?`, string(id)).
-		Scan(&p.PlanID, &p.Status); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT r.plan, rp.jobs, rp.status FROM runs r JOIN run_policies rp ON rp.run=r.id WHERE r.id=?`, string(id)).
+		Scan(&p.PlanID, &p.Jobs, &p.Status); err != nil {
 		return p, err
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT state, reason FROM trials WHERE run=? ORDER BY rowid`, string(id))
 	if err != nil {
 		return p, err
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var st, reason string
 		if err := rows.Scan(&st, &reason); err != nil {
+			_ = rows.Close()
 			return p, err
 		}
 		p.Planned++
@@ -659,7 +714,7 @@ func (s Store) RunProgress(ctx context.Context, id core.RunID) (RunProgress, err
 			p.Done++
 		}
 	}
-	if err := rows.Err(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return p, err
 	}
 
@@ -677,22 +732,29 @@ func (s Store) RunProgress(ctx context.Context, id core.RunID) (RunProgress, err
 	if err != nil {
 		return p, err
 	}
-	defer decRows.Close()
 	for decRows.Next() {
 		var raw []byte
 		if err := decRows.Scan(&raw); err != nil {
+			_ = decRows.Close()
 			return p, err
 		}
 		var ent struct {
 			Decision *core.Decision
 		}
 		if err := json.Unmarshal(raw, &ent); err != nil || ent.Decision == nil {
+			_ = decRows.Close()
 			return p, fmt.Errorf("corrupt decision commit for run %s", id)
 		}
 		d := *ent.Decision
 		p.Decisions = append(p.Decisions, d)
 		if d.Cost == nil {
 			p.UnknownCost++
+		}
+		if len(d.Evidence) > 0 {
+			p.EvidenceCount++
+		}
+		if d.Status == "SUCCESS" {
+			p.SuccessCount++
 		}
 		if d.Status == "INFRA_ERROR" {
 			p.InfraErrors++
@@ -703,7 +765,27 @@ func (s Store) RunProgress(ctx context.Context, id core.RunID) (RunProgress, err
 			p.Valid++
 		}
 	}
-	return p, decRows.Err()
+	if err := errors.Join(decRows.Err(), decRows.Close()); err != nil {
+		return p, err
+	}
+	if len(p.Decisions) > 0 {
+		cov := float64(p.EvidenceCount) / float64(len(p.Decisions))
+		p.EvidenceCoverage = &cov
+	}
+
+	dispRows, err := s.db.QueryContext(ctx, `SELECT trial FROM events WHERE run=? AND kind='trial_claimed' ORDER BY id`, string(id))
+	if err != nil {
+		return p, err
+	}
+	for dispRows.Next() {
+		var trialID string
+		if err := dispRows.Scan(&trialID); err != nil {
+			_ = dispRows.Close()
+			return p, err
+		}
+		p.DispatchOrder = append(p.DispatchOrder, trialID)
+	}
+	return p, errors.Join(dispRows.Err(), dispRows.Close())
 }
 
 func (s Store) AttemptCharges(ctx context.Context, token string) ([]ChargeRecord, error) {

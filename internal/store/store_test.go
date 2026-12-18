@@ -364,3 +364,50 @@ PRAGMA user_version=1;`
 		t.Fatalf("verify after v1->v2 migration failed: %v", err)
 	}
 }
+
+func TestClaimWithLimitsAndIdempotentCancel(t *testing.T) {
+	ctx := t.Context()
+	p, err := core.Compile(core.Definition{
+		Version: "eval/1",
+		Repeats: 1,
+		Cells: []core.Cell{
+			{Task: core.Task{Domain: "state/1", Input: "q1"}, Assessment: core.Assessment{Rule: "state/1"}, Subject: core.Subject{Adapter: "a1"}, Binding: core.Binding{Environment: "box", TimeoutMS: 1, MaxNanoUSD: "10"}},
+			{Task: core.Task{Domain: "state/1", Input: "q2"}, Assessment: core.Assessment{Rule: "state/1"}, Subject: core.Subject{Adapter: "a2"}, Binding: core.Binding{Environment: "box", TimeoutMS: 1, MaxNanoUSD: "10"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenStore(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	r, err := s.CreateRunWithPolicy(ctx, p, "run-lim", RunPolicy{Jobs: 2, AccountLimit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimAttemptWithLimits(ctx, ClaimRequest{RunID: r.ID, TrialID: r.Trials[0].ID}, ClaimConstraints{Account: "acct-1", AccountLimit: 2, BackendLimit: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimAttemptWithLimits(ctx, ClaimRequest{RunID: r.ID, TrialID: r.Trials[1].ID}, ClaimConstraints{Account: "acct-2", AccountLimit: 2, BackendLimit: 1}); !errors.Is(err, ErrBackendBusy) {
+		t.Fatalf("expected ErrBackendBusy across distinct accounts when BackendLimit=1, got %v", err)
+	}
+	if err := s.CancelRun(ctx, r.ID, "first cancel"); err != nil {
+		t.Fatal(err)
+	}
+	var before int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE run=?`, string(r.ID)).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CancelRun(ctx, r.ID, "second cancel no-op"); err != nil {
+		t.Fatal(err)
+	}
+	var after int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE run=?`, string(r.ID)).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if before != after {
+		t.Fatalf("idempotent CancelRun emitted duplicate event: before=%d after=%d", before, after)
+	}
+}

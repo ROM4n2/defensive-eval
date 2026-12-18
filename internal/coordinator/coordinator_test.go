@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"dfs-eval/internal/core"
@@ -12,12 +14,15 @@ import (
 )
 
 type stubBackend struct {
+	mu    sync.Mutex
 	calls int
 	exec  func(context.Context, AttemptRequest) (ExecutionResult, error)
 }
 
 func (b *stubBackend) Execute(ctx context.Context, req AttemptRequest) (ExecutionResult, error) {
+	b.mu.Lock()
 	b.calls++
+	b.mu.Unlock()
 	return b.exec(ctx, req)
 }
 
@@ -375,6 +380,148 @@ func TestReconcileSendCleanAndExecuted(t *testing.T) {
 		}
 		if prog2.Cancelled != 2 || prog2.Ready != 0 || prog2.Active != 0 || prog2.ReservedNanoUSD != 0 {
 			t.Fatalf("expected both trials cancelled with 0 reserved: %+v", prog2)
+		}
+	})
+}
+
+func TestBoundedScheduleEdgeCases(t *testing.T) {
+	plan, err := core.Parse([]byte(`{"schema_version":"eval/1","seed":3,"repeats":1,"cells":[
+		{"task":{"domain":"state/1","input":"q1"},"assessment":{"rule":"state/1"},"subject":{"adapter":"cli:a","model":"m1"},"binding":{"timeout_ms":5000,"environment":"box","max_nano_usd":"50","price":"p1"}},
+		{"task":{"domain":"state/1","input":"q2"},"assessment":{"rule":"state/1"},"subject":{"adapter":"cli:a","model":"m2"},"binding":{"timeout_ms":5000,"environment":"box","max_nano_usd":"50","price":"p1"}},
+		{"task":{"domain":"state/1","input":"q3"},"assessment":{"rule":"state/1"},"subject":{"adapter":"cli:a","model":"m3"},"binding":{"timeout_ms":5000,"environment":"box","max_nano_usd":"50","price":"p1"}}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("backend_limit_and_infra_plus_unrun_budget_rate_exclusion", func(t *testing.T) {
+		s, err := store.OpenStore(t.Context(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		// Budget allows 2 trials (100 = 20 + 50, then 3rd needs 50 -> >100): q1 hits INFRA_ERROR (cost 20), q2 SUCCESS (cost 30), q3 stays ready!
+		budget := int64(90)
+		r, err := s.CreateRunWithPolicy(t.Context(), plan, "run-edge-1", store.RunPolicy{Jobs: 3, AccountLimit: 3, MaxTotalNanoUSD: &budget})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be := &stubBackend{exec: func(_ context.Context, req AttemptRequest) (ExecutionResult, error) {
+			dur, c20, c30 := int64(5), int64(20), int64(30)
+			if req.Cell.Spec.Task.Input == "q1" {
+				return ExecutionResult{Signal: "infra_error", Duration: &dur, Charges: []core.Charge{{Request: "r1", Cost: &c20}}, RetryableInfraErr: false, Reason: "perm infra"}, nil
+			}
+			in := &domain.AssessmentInput{Kind: "state", Signal: "completed", Timeout: 5000, Duration: &dur}
+			in.Observation.Attempt = req.AttemptToken
+			in.Observation.Rule = req.Cell.AssessmentID
+			in.Observation.Ref = "proof.json"
+			in.Observation.Expected = req.Cell.Spec.Task.Input
+			in.Observation.Actual = req.Cell.Spec.Task.Input
+			return ExecutionResult{Signal: "completed", Duration: &dur, Charges: []core.Charge{{Request: "r1", Cost: &c30}}, CandidateDigest: "d", Artifacts: map[string][]byte{"proof.json": []byte("ok")}, AssessmentInput: in}, nil
+		}}
+		c := New(s, be, Options{Jobs: 3, AccountLimit: 3})
+		if _, err := c.Schedule(t.Context(), r.ID, Limits{Jobs: -1}); err == nil {
+			t.Fatal("expected negative Jobs rejection")
+		}
+		prog, err := c.Schedule(t.Context(), r.ID, Limits{Jobs: 3, BackendLimit: 1, AccountLimit: 3})
+		if !errors.Is(err, store.ErrRunBudgetExhausted) {
+			t.Fatalf("expected ErrRunBudgetExhausted, got %v prog=%+v", err, prog)
+		}
+		if prog.MaxConcurrentObserved != 1 || prog.WaitReasons["backend_busy"] == 0 {
+			t.Fatalf("expected BackendLimit=1 cap with backend_busy wait reason: %+v", prog)
+		}
+		if prog.Done != 2 || prog.Valid != 1 || prog.InfraErrors != 1 || prog.Ready != 1 || prog.SuccessCount != 1 {
+			t.Fatalf("unexpected counts: %+v", prog)
+		}
+		if prog.SuccessRate == nil || *prog.SuccessRate != 1.0 {
+			t.Fatalf("expected SuccessRate=1.0 excluding INFRA_ERROR and unrun ready trial: %+v", prog.SuccessRate)
+		}
+	})
+
+	t.Run("pending_verify_freezes_its_block_while_other_block_finishes", func(t *testing.T) {
+		twoPlan, err := core.Parse([]byte(`{"schema_version":"eval/1","seed":1,"repeats":1,"cells":[
+			{"task":{"domain":"state/1","input":"q1"},"assessment":{"rule":"state/1"},"subject":{"adapter":"cli:a","model":"m1"},"binding":{"timeout_ms":5000,"environment":"box","max_nano_usd":"50","price":"p1"}},
+			{"task":{"domain":"state/1","input":"q1"},"assessment":{"rule":"state/1"},"subject":{"adapter":"cli:b","model":"m2"},"binding":{"timeout_ms":5000,"environment":"box","max_nano_usd":"50","price":"p1"}},
+			{"task":{"domain":"state/1","input":"q2"},"assessment":{"rule":"state/1"},"subject":{"adapter":"cli:a","model":"m3"},"binding":{"timeout_ms":5000,"environment":"box","max_nano_usd":"50","price":"p1"}}
+		]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := store.OpenStore(t.Context(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		r, err := s.CreateRunWithPolicy(t.Context(), twoPlan, "run-pv-block", store.RunPolicy{Jobs: 2, AccountLimit: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var q1FirstFailed atomic.Bool
+		be := &stubBackend{exec: func(_ context.Context, req AttemptRequest) (ExecutionResult, error) {
+			if req.Cell.Spec.Task.Input == "q1" && q1FirstFailed.CompareAndSwap(false, true) {
+				return ExecutionResult{}, errors.New("unverified crash")
+			}
+			dur, c10 := int64(5), int64(10)
+			in := &domain.AssessmentInput{Kind: "state", Signal: "completed", Timeout: 5000, Duration: &dur}
+			in.Observation.Attempt = req.AttemptToken
+			in.Observation.Rule = req.Cell.AssessmentID
+			in.Observation.Ref = "proof.json"
+			in.Observation.Expected = req.Cell.Spec.Task.Input
+			in.Observation.Actual = req.Cell.Spec.Task.Input
+			return ExecutionResult{Signal: "completed", Duration: &dur, Charges: []core.Charge{{Request: "r1", Cost: &c10}}, CandidateDigest: "d", Artifacts: map[string][]byte{"proof.json": []byte("ok")}, AssessmentInput: in}, nil
+		}}
+		c := New(s, be, Options{Jobs: 2, AccountLimit: 2})
+		prog, err := c.Schedule(t.Context(), r.ID, Limits{Jobs: 2, AccountLimit: 2})
+		if !errors.Is(err, ErrPendingVerification) {
+			t.Fatalf("expected ErrPendingVerification, got err=%v prog=%+v", err, prog)
+		}
+		// q1 cli:a -> pending_verify freezes q1 cli:b (ready), while independent block q2 finishes (Done=1)!
+		if prog.PendingVerify != 1 || prog.Ready != 1 || prog.Done != 1 || prog.SuccessCount != 1 {
+			t.Fatalf("expected block 1 frozen (1 pv, 1 ready) and block 2 done: %+v", prog)
+		}
+	})
+
+	t.Run("non_ctx_worker_error_drains_without_cancelling_unrun_trials", func(t *testing.T) {
+		s, err := store.OpenStore(t.Context(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		r, err := s.CreateRunWithPolicy(t.Context(), plan, "run-nonctx-err", store.RunPolicy{Jobs: 2, AccountLimit: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var entered atomic.Int32
+		rel := make(chan struct{})
+		be := &stubBackend{exec: func(_ context.Context, req AttemptRequest) (ExecutionResult, error) {
+			if req.Cell.Spec.Task.Input == "q1" || req.Cell.Spec.Task.Input == "q2" {
+				if entered.Add(1) == 2 {
+					close(rel)
+				} else {
+					<-rel
+				}
+			}
+			dur, c10 := int64(5), int64(10)
+			kind := "state"
+			if req.Cell.Spec.Task.Input == "q1" {
+				// Provokes domain.Assess error (wd.runErr != nil) with ctx uncancelled!
+				kind = "unsupported-domain"
+			}
+			in := &domain.AssessmentInput{Kind: kind, Signal: "completed", Timeout: 5000, Duration: &dur}
+			in.Observation.Attempt = req.AttemptToken
+			in.Observation.Rule = req.Cell.AssessmentID
+			in.Observation.Ref = "proof.json"
+			in.Observation.Expected = req.Cell.Spec.Task.Input
+			in.Observation.Actual = req.Cell.Spec.Task.Input
+			return ExecutionResult{Signal: "completed", Duration: &dur, Charges: []core.Charge{{Request: "r1", Cost: &c10}}, CandidateDigest: "d", Artifacts: map[string][]byte{"proof.json": []byte("ok")}, AssessmentInput: in}, nil
+		}}
+		c := New(s, be, Options{Jobs: 2, AccountLimit: 3})
+		prog, err := c.Schedule(t.Context(), r.ID, Limits{Jobs: 2, AccountLimit: 3})
+		if err == nil {
+			t.Fatal("expected unsupported domain worker error")
+		}
+		if prog.Status != "active" || prog.Cancelled != 0 || prog.PendingVerify != 1 || prog.Done != 1 || prog.Ready != 1 {
+			t.Fatalf("non-ctx worker error must drain q2 without cancelling run or unrun q3: prog=%+v err=%v", prog, err)
 		}
 	})
 }

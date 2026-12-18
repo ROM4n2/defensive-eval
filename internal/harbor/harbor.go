@@ -1159,6 +1159,10 @@ type coordinatorAdapter struct {
 	harbor *Harbor
 }
 
+func (a *coordinatorAdapter) LiveConcurrencyErr() error {
+	return errors.New("live Harbor concurrent execution (jobs > 1) is closed prior to M14 readiness verification")
+}
+
 func outcomeToSignal(o runner.RunOutcome) string {
 	switch o {
 	case runner.OutcomeCompleted:

@@ -3,9 +3,13 @@ package coordinator
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	randv2 "math/rand/v2"
+
 	"slices"
 	"strconv"
 	"strings"
@@ -13,27 +17,41 @@ import (
 
 	"dfs-eval/internal/core"
 	"dfs-eval/internal/domain"
+	"dfs-eval/internal/report"
 	"dfs-eval/internal/store"
 )
 
 var (
-	ErrBackendUnconfigured = errors.New("coordinator backend not configured")
-	ErrUnsupportedJobs     = errors.New("only jobs=1 serial scheduling is supported")
-	ErrPendingVerification = errors.New("run has trials pending verification; manual reconciliation required")
-	ErrRunCancelled        = errors.New("run cancelled")
+	ErrBackendUnconfigured    = errors.New("coordinator backend not configured")
+	ErrUnsupportedJobs        = errors.New("invalid or unadmitted jobs policy")
+	ErrConcurrencyNotOpened   = errors.New("concurrent execution is not admitted")
+	ErrPolicyMismatch         = errors.New("concurrency policy mismatch")
+	ErrPendingVerification    = errors.New("run has trials pending verification; manual reconciliation required")
+	ErrRunCancelled           = errors.New("run cancelled")
 )
 
 type Progress = store.RunProgress
 
 type Options struct {
 	Jobs            int
+	BackendLimit    int
 	MaxInfraRetries int
 	MaxTotalNanoUSD *int64
 	CleanupTimeout  time.Duration
 	Account         string
+	Accounts        map[string]string
 	AccountLimit    int
+	AccountLimits   map[string]int
 	KeyIssuer       KeyIssuer
 	Reconciler      Reconciler
+}
+
+type Limits struct {
+	Jobs            int
+	BackendLimit    int
+	AccountLimit    int
+	AccountLimits   map[string]int
+	MaxInfraRetries *int
 }
 
 type IssuedKey struct {
@@ -111,11 +129,19 @@ func (c *Coordinator) validateConfig() (int, error) {
 	if jobs == 0 {
 		jobs = 1
 	}
-	if jobs != 1 {
+	if jobs < 1 {
 		return 0, fmt.Errorf("%w: got jobs=%d", ErrUnsupportedJobs, jobs)
 	}
 	if c.backend == nil {
 		return 0, ErrBackendUnconfigured
+	}
+	if jobs > 1 {
+		if guard, ok := c.backend.(interface{ LiveConcurrencyErr() error }); ok {
+			return 0, errors.Join(ErrConcurrencyNotOpened, guard.LiveConcurrencyErr())
+		}
+	}
+	if c.opts.BackendLimit < 0 {
+		return 0, fmt.Errorf("backend_limit must be >= 0, got %d", c.opts.BackendLimit)
 	}
 	if c.opts.MaxInfraRetries < 0 {
 		return 0, fmt.Errorf("max_infra_retries must be >= 0, got %d", c.opts.MaxInfraRetries)
@@ -131,6 +157,13 @@ func (c *Coordinator) cleanupTimeout() time.Duration {
 }
 
 func (c *Coordinator) accountFor(cell core.FrozenCell) string {
+	if len(c.opts.Accounts) > 0 {
+		for _, k := range []string{cell.ID, cell.Spec.Subject.Adapter, cell.Spec.Subject.Model} {
+			if acct := strings.TrimSpace(c.opts.Accounts[k]); acct != "" {
+				return acct
+			}
+		}
+	}
 	if strings.TrimSpace(c.opts.Account) != "" {
 		return strings.TrimSpace(c.opts.Account)
 	}
@@ -138,6 +171,25 @@ func (c *Coordinator) accountFor(cell core.FrozenCell) string {
 		return strings.TrimSpace(cell.Spec.Subject.Model)
 	}
 	return "default"
+}
+
+func (c *Coordinator) accountLimitFor(acct string, limits Limits, storedLimit int) int {
+	if limits.AccountLimits != nil && limits.AccountLimits[acct] > 0 {
+		return limits.AccountLimits[acct]
+	}
+	if c.opts.AccountLimits != nil && c.opts.AccountLimits[acct] > 0 {
+		return c.opts.AccountLimits[acct]
+	}
+	if limits.AccountLimit > 0 {
+		return limits.AccountLimit
+	}
+	if c.opts.AccountLimit > 0 {
+		return c.opts.AccountLimit
+	}
+	if storedLimit > 0 {
+		return storedLimit
+	}
+	return 1
 }
 
 func (c *Coordinator) Start(ctx context.Context, plan core.Plan) (core.RunID, error) {
@@ -180,27 +232,158 @@ func (c *Coordinator) StartRun(ctx context.Context, plan core.Plan, id core.RunI
 	return c.Resume(ctx, id)
 }
 
+// SummarizeProgress populates capability rates from the single report.Analyze SSOT.
+// Unrun trials (ready/active/pending_verify/cancelled) and INFRA_ERROR rows never enter capability failure rates.
+func SummarizeProgress(prog *Progress) error {
+	ana, err := report.Analyze(prog.Decisions)
+	if err != nil {
+		return err
+	}
+	if len(ana.Systems) > 0 {
+		rates := make(map[string]float64, len(ana.Systems))
+		for sys, sum := range ana.Systems {
+			if sum.Rate != nil {
+				rates[sys] = *sum.Rate
+			}
+		}
+		if len(rates) > 0 {
+			prog.SystemRates = rates
+		}
+	}
+	if ana.Rate != nil {
+		r := *ana.Rate
+		prog.SuccessRate = &r
+	}
+	return nil
+}
+
 func (c *Coordinator) Status(ctx context.Context, id core.RunID) (Progress, error) {
-	return c.store.RunProgress(ctx, id)
+	prog, err := c.store.RunProgress(ctx, id)
+	if err != nil {
+		return prog, err
+	}
+	if err := SummarizeProgress(&prog); err != nil {
+		return prog, err
+	}
+	return prog, nil
 }
 
 func (c *Coordinator) Resume(ctx context.Context, id core.RunID) (Progress, error) {
-	if _, err := c.validateConfig(); err != nil {
-		return Progress{}, err
+	return c.Schedule(ctx, id, Limits{
+		Jobs:         c.opts.Jobs,
+		BackendLimit: c.opts.BackendLimit,
+		AccountLimit: c.opts.AccountLimit,
+	})
+}
+
+type blockKey struct {
+	TaskID string
+	Repeat int
+}
+
+type scheduleBlock struct {
+	key    blockKey
+	trials []store.TrialSnapshot
+}
+
+func buildFrozenBlocks(plan core.Plan, trials []store.TrialSnapshot, jobs int) []scheduleBlock {
+	if jobs <= 1 {
+		blocks := make([]scheduleBlock, 0, len(trials))
+		for _, ts := range trials {
+			blocks = append(blocks, scheduleBlock{
+				key:    blockKey{TaskID: ts.Cell.TaskID, Repeat: ts.Repeat},
+				trials: []store.TrialSnapshot{ts},
+			})
+		}
+		return blocks
 	}
+	byKey := make(map[blockKey][]store.TrialSnapshot)
+	var keys []blockKey
+	for _, ts := range trials {
+		k := blockKey{TaskID: ts.Cell.TaskID, Repeat: ts.Repeat}
+		if _, seen := byKey[k]; !seen {
+			keys = append(keys, k)
+		}
+		byKey[k] = append(byKey[k], ts)
+	}
+	blocks := make([]scheduleBlock, 0, len(keys))
+	for _, k := range keys {
+		list := slices.Clone(byKey[k])
+		if len(list) > 1 {
+			sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%d", plan.Definition.Seed, k.TaskID, k.Repeat)))
+			s1 := binary.BigEndian.Uint64(sum[0:8])
+			s2 := binary.BigEndian.Uint64(sum[8:16])
+			rng := randv2.New(randv2.NewPCG(s1, s2))
+			rng.Shuffle(len(list), func(i, j int) {
+				list[i], list[j] = list[j], list[i]
+			})
+		}
+		blocks = append(blocks, scheduleBlock{key: k, trials: list})
+	}
+	return blocks
+}
+
+func (c *Coordinator) Schedule(ctx context.Context, id core.RunID, limits Limits) (Progress, error) {
+	if c.backend == nil {
+		return Progress{}, ErrBackendUnconfigured
+	}
+	if limits.Jobs < 0 {
+		return Progress{}, fmt.Errorf("%w: jobs must be >= 0, got %d", ErrUnsupportedJobs, limits.Jobs)
+	}
+	if c.opts.BackendLimit < 0 || limits.BackendLimit < 0 {
+		return Progress{}, fmt.Errorf("backend_limit must be >= 0")
+	}
+	if c.opts.AccountLimit < 0 || limits.AccountLimit < 0 {
+		return Progress{}, fmt.Errorf("account_limit must be >= 0")
+	}
+	if c.opts.MaxInfraRetries < 0 {
+		return Progress{}, fmt.Errorf("max_infra_retries must be >= 0, got %d", c.opts.MaxInfraRetries)
+	}
+	maxInfraRetries := c.opts.MaxInfraRetries
+	if limits.MaxInfraRetries != nil {
+		if *limits.MaxInfraRetries < 0 {
+			return Progress{}, fmt.Errorf("max_infra_retries must be >= 0, got %d", *limits.MaxInfraRetries)
+		}
+		maxInfraRetries = *limits.MaxInfraRetries
+	}
+
 	rec, err := c.store.LoadRun(ctx, id)
 	if err != nil {
 		return Progress{}, err
 	}
-	if rec.Policy.Jobs != 1 {
-		return Progress{}, fmt.Errorf("%w: run stored jobs=%d", ErrUnsupportedJobs, rec.Policy.Jobs)
+	effectiveJobs := limits.Jobs
+	if effectiveJobs == 0 {
+		effectiveJobs = c.opts.Jobs
 	}
+	if effectiveJobs == 0 {
+		effectiveJobs = rec.Policy.Jobs
+	}
+	if effectiveJobs < 1 {
+		return Progress{}, fmt.Errorf("%w: got jobs=%d", ErrUnsupportedJobs, effectiveJobs)
+	}
+	if rec.Policy.Jobs > 0 && effectiveJobs != rec.Policy.Jobs {
+		return Progress{}, fmt.Errorf("%w: stored run jobs=%d, requested jobs=%d", ErrPolicyMismatch, rec.Policy.Jobs, effectiveJobs)
+	}
+	if effectiveJobs > 1 {
+		if guard, ok := c.backend.(interface{ LiveConcurrencyErr() error }); ok {
+			return Progress{}, errors.Join(ErrConcurrencyNotOpened, guard.LiveConcurrencyErr())
+		}
+	}
+	backendLimit := limits.BackendLimit
+	if backendLimit == 0 {
+		backendLimit = c.opts.BackendLimit
+	}
+	if backendLimit <= 0 {
+		backendLimit = effectiveJobs
+	}
+	activeCap := min(effectiveJobs, backendLimit)
 
 	if err := c.reconcileInterrupted(ctx, rec); err != nil {
 		prog, pErr := c.readProgressDetached(id)
 		if pErr != nil {
 			return Progress{}, errors.Join(err, pErr)
 		}
+		_ = SummarizeProgress(&prog)
 		return prog, err
 	}
 
@@ -209,56 +392,202 @@ func (c *Coordinator) Resume(ctx context.Context, id core.RunID) (Progress, erro
 		return Progress{}, err
 	}
 
+	batchStart := time.Now()
 	executed := 0
+	maxConcurrent := 0
+	waitReasons := map[string]int{}
 	var blocker error
+	var pendingBlocker error
+
 	if rec.Status == "cancelled" {
 		c.cancelRemaining(id, "run cancelled")
 	} else {
+		blocks := buildFrozenBlocks(rec.Plan, rec.Trials, effectiveJobs)
+		blockActive := make([]bool, len(blocks))
+		trialStates := make(map[string]string, len(rec.Trials))
 		for _, ts := range rec.Trials {
-			if ts.State != "ready" {
-				continue
-			}
-			if ctx.Err() != nil {
-				c.cancelRemaining(id, "run context cancelled")
+			trialStates[ts.ID] = ts.State
+		}
+
+		type workerDone struct {
+			blockIdx int
+			trialID  string
+			outcome  attemptOutcome
+			runErr   error
+		}
+		doneCh := make(chan workerDone, activeCap)
+		activeWorkers := 0
+		draining := false
+		ctxCancelled := false
+
+		for {
+			if ctx.Err() != nil && !ctxCancelled {
+				draining = true
+				ctxCancelled = true
 				blocker = ctx.Err()
-				break
 			}
-			for {
-				if ctx.Err() != nil {
-					c.cancelRemaining(id, "run context cancelled")
-					blocker = ctx.Err()
-					break
-				}
-				lease, claimErr := c.store.ClaimAttempt(ctx, store.ClaimRequest{RunID: id, TrialID: ts.ID}, c.accountFor(ts.Cell))
-				if claimErr != nil {
-					if errors.Is(claimErr, store.ErrRunBudgetExhausted) || errors.Is(claimErr, store.ErrAccountFrozen) || errors.Is(claimErr, store.ErrAccountBusy) {
-						blocker = claimErr
+			var claimBlocker error
+
+			if !draining {
+			blockScan:
+				for bIdx := range blocks {
+					if activeWorkers >= activeCap {
+						if hasNextReadyBlock(blocks[bIdx:], blockActive[bIdx:], trialStates) {
+							waitReasons["backend_busy"]++
+						}
+						break blockScan
+					}
+					if blockActive[bIdx] {
+						if hasMoreReadyInBlock(blocks[bIdx], trialStates) {
+							waitReasons["block_serial"]++
+						}
+						continue
+					}
+					var nextTS *store.TrialSnapshot
+					var pendingInBlock bool
+					for i := range blocks[bIdx].trials {
+						ts := &blocks[bIdx].trials[i]
+						st := trialStates[ts.ID]
+						switch st {
+						case "done", "cancelled":
+							continue
+						case "pending_verify":
+							pendingInBlock = true
+						case "ready":
+							nextTS = ts
+						case "active":
+							pendingInBlock = true
+						}
 						break
 					}
-					prog, pErr := c.readProgressDetached(id)
-					prog.ExecutedThisRun = executed
-					return prog, errors.Join(claimErr, pErr)
-				}
-				executed++
-				outcome, runErr := c.runOneAttempt(ctx, lease, ts.Cell, rec.Policy.MaxInfraRetries)
-				if runErr != nil {
-					if ctx.Err() != nil {
-						c.cancelRemaining(id, "run context cancelled")
+					if pendingInBlock {
+						if pendingBlocker == nil {
+							pendingBlocker = ErrPendingVerification
+						}
+						continue
 					}
-					prog, pErr := c.readProgressDetached(id)
-					prog.ExecutedThisRun = executed
-					return prog, errors.Join(runErr, pErr)
+					if nextTS == nil {
+						continue
+					}
+
+					acct := c.accountFor(nextTS.Cell)
+					accLim := c.accountLimitFor(acct, limits, rec.Policy.AccountLimit)
+					lease, claimErr := c.store.ClaimAttemptWithLimits(ctx, store.ClaimRequest{RunID: id, TrialID: nextTS.ID}, store.ClaimConstraints{
+						Account:      acct,
+						AccountLimit: accLim,
+						BackendLimit: activeCap,
+					})
+					if claimErr != nil {
+						switch {
+						case errors.Is(claimErr, store.ErrAccountBusy):
+							waitReasons["account_busy"]++
+							continue
+						case errors.Is(claimErr, store.ErrAccountFrozen):
+							waitReasons["account_frozen"]++
+							if claimBlocker == nil {
+								claimBlocker = store.ErrAccountFrozen
+							}
+							continue
+						case errors.Is(claimErr, store.ErrRunBudgetExhausted):
+							waitReasons["budget_exhausted"]++
+							if claimBlocker == nil {
+								claimBlocker = store.ErrRunBudgetExhausted
+							}
+							continue
+						case errors.Is(claimErr, store.ErrBackendBusy):
+							waitReasons["backend_busy"]++
+							continue
+						default:
+							if ctx.Err() != nil {
+								draining = true
+								ctxCancelled = true
+								blocker = ctx.Err()
+								break blockScan
+							}
+							for activeWorkers > 0 {
+								wd := <-doneCh
+								activeWorkers--
+								blockActive[wd.blockIdx] = false
+							}
+							prog, pErr := c.readProgressDetached(id)
+							prog.ExecutedThisRun = executed
+							prog.MaxConcurrentObserved = maxConcurrent
+							if len(waitReasons) > 0 {
+								prog.WaitReasons = waitReasons
+							}
+							if executed > 0 {
+								prog.WallClockMS = max(int64(1), time.Since(batchStart).Milliseconds())
+							}
+							_ = SummarizeProgress(&prog)
+							return prog, errors.Join(claimErr, pErr)
+						}
+					}
+
+					blockActive[bIdx] = true
+					trialStates[nextTS.ID] = "active"
+					activeWorkers++
+					executed++
+					if activeWorkers > maxConcurrent {
+						maxConcurrent = activeWorkers
+					}
+					tsCopy := *nextTS
+					idxCopy := bIdx
+					lCopy := lease
+					go func() {
+						outc, rErr := c.runOneAttempt(ctx, lCopy, tsCopy.Cell, maxInfraRetries)
+						doneCh <- workerDone{blockIdx: idxCopy, trialID: tsCopy.ID, outcome: outc, runErr: rErr}
+					}()
 				}
-				if outcome == attemptRetryReady {
-					continue
+			}
+
+			if activeWorkers == 0 {
+				if blocker == nil && claimBlocker != nil {
+					blocker = claimBlocker
 				}
-				if outcome == attemptPendingVerify && blocker == nil {
-					blocker = ErrPendingVerification
+				if ctxCancelled {
+					c.cancelRemaining(id, "run context cancelled")
 				}
 				break
 			}
-			if errors.Is(blocker, context.Canceled) || errors.Is(blocker, context.DeadlineExceeded) {
-				break
+
+			var wd workerDone
+			if !draining {
+				select {
+				case wd = <-doneCh:
+				case <-ctx.Done():
+					draining = true
+					ctxCancelled = true
+					blocker = ctx.Err()
+					wd = <-doneCh
+				}
+			} else {
+				wd = <-doneCh
+			}
+			activeWorkers--
+			blockActive[wd.blockIdx] = false
+			switch wd.outcome {
+			case attemptDone:
+				trialStates[wd.trialID] = "done"
+			case attemptRetryReady:
+				trialStates[wd.trialID] = "ready"
+			case attemptPendingVerify:
+				trialStates[wd.trialID] = "pending_verify"
+				if pendingBlocker == nil {
+					pendingBlocker = ErrPendingVerification
+				}
+			case attemptCancelled:
+				trialStates[wd.trialID] = "cancelled"
+			}
+			if wd.runErr != nil {
+				draining = true
+				if ctx.Err() != nil {
+					ctxCancelled = true
+					if blocker == nil {
+						blocker = ctx.Err()
+					}
+				} else if blocker == nil {
+					blocker = wd.runErr
+				}
 			}
 		}
 	}
@@ -268,6 +597,16 @@ func (c *Coordinator) Resume(ctx context.Context, id core.RunID) (Progress, erro
 		return prog, err
 	}
 	prog.ExecutedThisRun = executed
+	prog.MaxConcurrentObserved = maxConcurrent
+	if len(waitReasons) > 0 {
+		prog.WaitReasons = waitReasons
+	}
+	if executed > 0 {
+		prog.WallClockMS = max(int64(1), time.Since(batchStart).Milliseconds())
+	}
+	if blocker == nil && pendingBlocker != nil {
+		blocker = pendingBlocker
+	}
 	if prog.PendingVerify > 0 && blocker == nil {
 		blocker = ErrPendingVerification
 	}
@@ -278,10 +617,48 @@ func (c *Coordinator) Resume(ctx context.Context, id core.RunID) (Progress, erro
 			if next, nErr := c.readProgressDetached(id); nErr == nil {
 				prog = next
 				prog.ExecutedThisRun = executed
+				prog.MaxConcurrentObserved = maxConcurrent
+				if len(waitReasons) > 0 {
+					prog.WaitReasons = waitReasons
+				}
+				if executed > 0 {
+					prog.WallClockMS = max(int64(1), time.Since(batchStart).Milliseconds())
+				}
 			}
 		}
 	}
+	if sErr := SummarizeProgress(&prog); sErr != nil && blocker == nil {
+		blocker = sErr
+	}
 	return prog, blocker
+}
+
+func hasMoreReadyInBlock(b scheduleBlock, states map[string]string) bool {
+	for i := range b.trials {
+		if states[b.trials[i].ID] == "ready" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNextReadyBlock(blocks []scheduleBlock, blockActive []bool, states map[string]string) bool {
+	for i := range blocks {
+		if blockActive[i] {
+			continue
+		}
+		for j := range blocks[i].trials {
+			st := states[blocks[i].trials[j].ID]
+			if st == "done" || st == "cancelled" {
+				continue
+			}
+			if st == "ready" {
+				return true
+			}
+			break
+		}
+	}
+	return false
 }
 
 func (c *Coordinator) readProgressDetached(id core.RunID) (Progress, error) {
@@ -745,6 +1122,7 @@ func (c *Coordinator) concludeAttempt(ctx, cleanupCtx context.Context, lease sto
 			f, aErr := c.domain.Assess(ctx, in)
 			if aErr != nil {
 				_ = c.store.UpdateActionState(cleanupCtx, lease, "assess", "unknown", "", []byte(aErr.Error()))
+				_ = c.store.MarkAttemptPendingVerify(cleanupCtx, lease.RunID, lease.TrialID, lease.Token, "assessment failed: "+aErr.Error())
 				return attemptPendingVerify, aErr
 			}
 			fRaw, _ := json.Marshal(f)
