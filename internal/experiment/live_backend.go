@@ -22,7 +22,6 @@ import (
 	"dfs-eval/internal/manifest"
 	"dfs-eval/internal/preflight"
 	"dfs-eval/internal/runner"
-	"dfs-eval/internal/verdict"
 )
 
 var (
@@ -47,6 +46,7 @@ type TaskBundle struct {
 
 // LiveBackendConfig configures the real Harbor + Docker + Pi + Magpie M7 TrialBackend.
 type LiveBackendConfig struct {
+	TrustedPins    map[string]BundlePin
 	HarborBin      string
 	DockerBin      string
 	MagpieURL      string // default "http://127.0.0.1:3425"
@@ -95,7 +95,8 @@ func DefaultCommandRunner() preflight.CommandRunner {
 
 // HarborLiveBackend implements TrialBackend against real Harbor 0.28.0 + Docker + Pi + Magpie.
 type HarborLiveBackend struct {
-	cfg LiveBackendConfig
+	assets map[string]admittedBundle
+	cfg    LiveBackendConfig
 }
 
 // NewHarborLiveBackend constructs a live TrialBackend with safe defaults.
@@ -127,6 +128,12 @@ func NewHarborLiveBackend(cfg LiveBackendConfig) *HarborLiveBackend {
 // RunMeteringProbe sends one minimal authorized streaming request through MeteringProxy to verify
 // exact served model identity, key isolation, non-zero usage metering, and cancelled-context reconciliation.
 func (b *HarborLiveBackend) RunMeteringProbe(ctx context.Context, spec manifest.TrialSpec, key EphemeralKey) (MeteringProbeResult, error) {
+	if _, err := b.verified(spec.TaskID); err != nil {
+		return MeteringProbeResult{}, err
+	}
+	return b.probe(ctx, spec, key)
+}
+func (b *HarborLiveBackend) probe(ctx context.Context, spec manifest.TrialSpec, key EphemeralKey) (MeteringProbeResult, error) {
 	if b.cfg.KeyIssuer != nil && key.KeyID != "" {
 		defer func() {
 			revCtx, cancel := context.WithTimeout(context.Background(), b.cfg.CleanupTimeout)
@@ -220,33 +227,22 @@ func (b *HarborLiveBackend) RunMeteringProbe(ctx context.Context, spec manifest.
 }
 
 type liveAgentResult struct {
-	ContainerID     string   `json:"container_id"`
-	PiVersion       string   `json:"pi_version"`
-	DFSCLIAvailable bool     `json:"dfs_cli_available"`
-	DFSCLIVersion   string   `json:"dfs_cli_version"`
-	DFSCLIDigest    string   `json:"dfs_cli_digest"`
-	DFSSkillsDigest string   `json:"dfs_skills_digest"`
-	DFSHooksDigest  string   `json:"dfs_hooks_digest"`
-	SkillsInstalled []string `json:"skills_installed"`
-	SkillsExecuted  []string `json:"skills_executed"`
-	PiExitCode      int      `json:"pi_exit_code"`
-	PiStdoutTail    string   `json:"pi_stdout_tail"`
-	PiStderr        string   `json:"pi_stderr"`
-	DurationMS      int64    `json:"duration_ms"`
+	ContainerID         string   `json:"container_id"`
+	PiVersion           string   `json:"pi_version"`
+	DFSCLIAvailable     bool     `json:"dfs_cli_available"`
+	DFSCLIVersion       string   `json:"dfs_cli_version"`
+	DFSCLIDigest        string   `json:"dfs_cli_digest"`
+	DFSSkillsDigest     string   `json:"dfs_skills_digest"`
+	DFSHooksDigest      string   `json:"dfs_hooks_digest"`
+	SkillsInstalled     []string `json:"skills_installed"`
+	SkillsExecuted      []string `json:"skills_executed"`
+	PiExitCode          int      `json:"pi_exit_code"`
+	PiStdoutTail        string   `json:"pi_stdout_tail"`
+	PiStderr            string   `json:"pi_stderr"`
+	DurationMS          int64    `json:"duration_ms"`
 	CandidateDigest     string   `json:"candidate_digest"`
 	CandidateFiles      int      `json:"candidate_files"`
 	DFSCLISourceVisible bool     `json:"dfs_cli_source_visible"`
-}
-
-type liveVerifierResult struct {
-	VerifierContainerID  string   `json:"verifier_container_id"`
-	ObservedDigest       string   `json:"observed_digest"`
-	ExistingPassed       bool     `json:"existing_passed"`
-	HiddenPassed         bool     `json:"hidden_passed"`
-	VerifierPassed       bool     `json:"verifier_passed"`
-	ConstraintsSatisfied bool     `json:"constraints_satisfied"`
-	ExecutedCases        []string `json:"executed_cases"`
-	FailureSummary       string   `json:"failure_summary"`
 }
 
 type staticResultHandle struct {
@@ -271,7 +267,7 @@ func (e *staticProcessExecutor) Start(_ context.Context, _ manifest.TrialSpec) (
 }
 
 // ExecuteTrial runs one isolated Harbor/Docker/Pi trial and its independent separate-sandbox verifier.
-func (b *HarborLiveBackend) ExecuteTrial(ctx context.Context, spec manifest.TrialSpec, attempt int, key EphemeralKey) (TrialExecution, error) {
+func (b *HarborLiveBackend) ExecuteTrial(ctx context.Context, spec manifest.TrialSpec, attempt int, key EphemeralKey) (result TrialExecution, resultErr error) {
 	if b.cfg.KeyIssuer != nil && key.KeyID != "" {
 		defer func() {
 			revCtx, cancel := context.WithTimeout(context.Background(), b.cfg.CleanupTimeout)
@@ -283,7 +279,8 @@ func (b *HarborLiveBackend) ExecuteTrial(ctx context.Context, spec manifest.Tria
 	if err := validateTaskID(spec.TaskID); err != nil {
 		return TrialExecution{}, err
 	}
-	bundle, bundleDir, err := b.loadTaskBundle(spec.TaskID)
+	snapshot, err := b.verified(spec.TaskID)
+	bundle := snapshot.Task
 	if err != nil {
 		return TrialExecution{}, err
 	}
@@ -319,11 +316,16 @@ func (b *HarborLiveBackend) ExecuteTrial(ctx context.Context, spec manifest.Tria
 		_ = proxy.Close()
 		return TrialExecution{}, err
 	}
-	defer os.RemoveAll(workDir)
+	retain := false
+	defer func() {
+		if !retain {
+			resultErr = errors.Join(resultErr, os.RemoveAll(workDir))
+		}
+	}()
 
 	taskDir := filepath.Join(workDir, fmt.Sprintf("task-%s-%s", spec.TaskID, spec.Group))
 	trialsDir := filepath.Join(workDir, "trials")
-	if err := b.writeLiveTrialTask(taskDir, bundleDir, bundle, spec, agentImage, proxy.ContainerBaseURL(b.cfg.GatewayHost), proxy.ProxyToken()); err != nil {
+	if err := b.writeLiveTrialTask(taskDir, snapshot, spec, agentImage, proxy.ContainerBaseURL(b.cfg.GatewayHost), proxy.ProxyToken()); err != nil {
 		_ = proxy.Close()
 		return TrialExecution{}, err
 	}
@@ -342,7 +344,15 @@ func (b *HarborLiveBackend) ExecuteTrial(ctx context.Context, spec manifest.Tria
 
 	// Explicitly close MeteringProxy BEFORE snapshotting events/models so all SSE handlers have completed.
 	_ = proxy.Close()
-	b.archiveTrialArtifacts(trialsDir, spec, attempt)
+	policy := EvidencePolicy{Agent: runErr == nil}
+	defer func() {
+		_, archiveErr := ArchiveAttempt(trialsDir, AttemptKey{b.cfg.ArtifactsDir, spec.TrialKey, attempt}, policy)
+		if archiveErr != nil {
+			retain = true
+			result.RetryableInfraErr = false
+			resultErr = errors.Join(resultErr, fmt.Errorf("archive attempt: %w", archiveErr))
+		}
+	}()
 
 	events := proxy.Events()
 	if runErr != nil && !fileExistsUnder(trialsDir, filepath.Join("agent", "trial_agent_result.json")) {
@@ -473,54 +483,27 @@ func (b *HarborLiveBackend) ExecuteTrial(ctx context.Context, spec manifest.Tria
 		}
 	}
 
-	ev := verdict.Evidence{
-		TrialKey:         spec.TrialKey,
-		TaskID:           spec.TaskID,
-		Group:            spec.Group,
-		Attempt:          attempt,
-		ExperimentDigest: spec.ExperimentDigest,
-		BaselineSHA:      spec.BaselineSHA,
-		VerifierVersion:  spec.Verifier.Version,
-		VerifierDigest:   spec.Verifier.Digest,
-		RequiredCases:    append([]string(nil), spec.ExistingTests...),
+	policy.Agent = true
+	policy.Verifier = outcome == runner.OutcomeCompleted
+	policy.Candidate = policy.Verifier && agentOut.CandidateDigest != ""
+	req := Requirements{spec, attempt, agentOut.ContainerID}
+	var observation VerifierObservation
+	verPath, readErr := findTrialFile(trialsDir, filepath.Join("verifier", "verifier_result.json"))
+	var raw []byte
+	if readErr == nil {
+		raw, readErr = os.ReadFile(verPath)
 	}
-
-	if verPath, vErr := findTrialFile(trialsDir, filepath.Join("verifier", "verifier_result.json")); vErr == nil {
-		if vRaw, rErr := os.ReadFile(verPath); rErr == nil {
-			var vOut liveVerifierResult
-			if uErr := json.Unmarshal(vRaw, &vOut); uErr == nil {
-				verCID := strings.TrimSpace(vOut.VerifierContainerID)
-				agentCID := strings.TrimSpace(agentOut.ContainerID)
-				if verCID == "" || (agentCID != "" && verCID == agentCID) {
-					ev.VerifierInfraError = true
-					ev.VerifierInfraReason = fmt.Sprintf("verifier container not independent (verifier=%q agent=%q)", verCID, agentCID)
-				} else {
-					ev.CandidateDigest = vOut.ObservedDigest
-					ev.ExecutedCases = append([]string(nil), vOut.ExecutedCases...)
-					ev.TotalExecuted = len(vOut.ExecutedCases)
-					ev.VerifierPassed = vOut.VerifierPassed
-					ev.RegressionDetected = !vOut.ExistingPassed
-					ev.ConstraintsSatisfied = vOut.ConstraintsSatisfied
-					ev.FailureSummary = vOut.FailureSummary
-					logBytes := vRaw
-					if stdoutP, lErr := findTrialFile(trialsDir, filepath.Join("verifier", "test-stdout.txt")); lErr == nil {
-						if lb, lbErr := os.ReadFile(stdoutP); lbErr == nil && len(lb) > 0 {
-							logBytes = lb
-						}
-					}
-					lSum := sha256.Sum256(logBytes)
-					ev.LogDigest = "sha256:" + hex.EncodeToString(lSum[:])
-				}
-			} else {
-				ev.VerifierInfraError = true
-				ev.VerifierInfraReason = "invalid verifier_result.json: " + uErr.Error()
-			}
-		}
-	} else {
+	if readErr == nil {
+		readErr = json.Unmarshal(raw, &observation)
+	}
+	ev, proofErr := CollectEvidence(req, observation)
+	if readErr != nil || proofErr != nil {
 		ev.VerifierInfraError = true
-		ev.VerifierInfraReason = "separate verifier output missing: " + vErr.Error()
+		ev.VerifierInfraReason = errors.Join(readErr, proofErr).Error()
 	}
-
+	if len(raw) > 0 {
+		ev.LogDigest = fmt.Sprintf("sha256:%x", sha256.Sum256(raw))
+	}
 	return TrialExecution{
 		Executor: &staticProcessExecutor{
 			obs: obs,

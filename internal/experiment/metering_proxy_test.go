@@ -236,6 +236,12 @@ func TestLiveBackendPathTraversalAndMeteringProbe(t *testing.T) {
 	}
 
 	bLive := NewHarborLiveBackend(LiveBackendConfig{MagpieURL: upstream.URL})
+	if _, err := bLive.RunMeteringProbe(t.Context(), spec, EphemeralKey{}); err == nil {
+		t.Fatal("unadmitted probe allowed")
+	}
+	f := FrozenBundle{Spec: manifest.TaskSpec{ID: "meter-test"}}
+	spec.TaskID = f.Spec.ID
+	bLive.assets = map[string]admittedBundle{spec.TaskID: {f, f.Pin()}}
 	res, err := bLive.RunMeteringProbe(t.Context(), spec, EphemeralKey{KeyID: "k1", Secret: "sk-ephemeral-probe-secret"})
 	if err != nil {
 		t.Fatalf("RunMeteringProbe failed: %v", err)

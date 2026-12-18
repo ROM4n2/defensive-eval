@@ -182,6 +182,12 @@ func Run(ctx context.Context, m manifest.Manifest, admission preflight.Report, b
 	if err := VerifyAdmission(m, trials, admission); err != nil {
 		return RunSummary{}, err
 	}
+	if live, ok := backend.(*HarborLiveBackend); ok {
+		backend, err = live.admit(m, admission)
+		if err != nil {
+			return RunSummary{}, err
+		}
+	}
 	if backend == nil {
 		return RunSummary{}, ErrExecutorUnconfigured
 	}
@@ -284,6 +290,11 @@ func Run(ctx context.Context, m manifest.Manifest, admission preflight.Report, b
 			finalCandidate = report.CandidateArtifact{}
 			summary.TotalAttempts++
 
+			if live, ok := backend.(*HarborLiveBackend); ok {
+				if _, err := live.verified(spec.TaskID); err != nil {
+					return summary, err
+				}
+			}
 			var trialKey EphemeralKey
 			if opts.KeyIssuer != nil {
 				issued, keyErr := opts.KeyIssuer.Issue(ctx, KeyRequest{

@@ -25,28 +25,31 @@ const (
 
 // Evidence binds independent verification outputs to a specific attempt, baseline, candidate, and verifier.
 type Evidence struct {
-	TrialKey             string         `json:"trial_key"`
-	TaskID               string         `json:"task_id"`
-	Group                manifest.Group `json:"group"`
-	Attempt              int            `json:"attempt"`
-	ExperimentDigest     string         `json:"experiment_digest"`
-	BaselineSHA          string         `json:"baseline_sha"`
-	CandidateDigest      string         `json:"candidate_digest"`
-	VerifierVersion      string         `json:"verifier_version"`
-	VerifierDigest       string         `json:"verifier_digest"`
-	RequiredCases        []string       `json:"required_cases"`
-	ExecutedCases        []string       `json:"executed_cases"`
-	TotalExecuted        int            `json:"total_executed"`
-	SkippedCount         int            `json:"skipped_count"`
-	EmptyRun             bool           `json:"empty_run"`
-	ReusedOldReceipt     bool           `json:"reused_old_receipt"`
-	VerifierInfraError   bool           `json:"verifier_infra_error"`
-	VerifierInfraReason  string         `json:"verifier_infra_reason,omitempty"`
-	VerifierPassed       bool           `json:"verifier_passed"`
-	RegressionDetected   bool           `json:"regression_detected"`
-	ConstraintsSatisfied bool           `json:"constraints_satisfied"`
-	LogDigest            string         `json:"log_digest"`
-	FailureSummary       string         `json:"failure_summary,omitempty"`
+	ExistingNodes        []string          `json:"existing_nodes,omitempty"`
+	HiddenNodes          []string          `json:"hidden_nodes,omitempty"`
+	SelectorNodes        map[string]string `json:"selector_nodes,omitempty"`
+	TrialKey             string            `json:"trial_key"`
+	TaskID               string            `json:"task_id"`
+	Group                manifest.Group    `json:"group"`
+	Attempt              int               `json:"attempt"`
+	ExperimentDigest     string            `json:"experiment_digest"`
+	BaselineSHA          string            `json:"baseline_sha"`
+	CandidateDigest      string            `json:"candidate_digest"`
+	VerifierVersion      string            `json:"verifier_version"`
+	VerifierDigest       string            `json:"verifier_digest"`
+	RequiredCases        []string          `json:"required_cases"`
+	ExecutedCases        []string          `json:"executed_cases"`
+	TotalExecuted        int               `json:"total_executed"`
+	SkippedCount         int               `json:"skipped_count"`
+	EmptyRun             bool              `json:"empty_run"`
+	ReusedOldReceipt     bool              `json:"reused_old_receipt"`
+	VerifierInfraError   bool              `json:"verifier_infra_error"`
+	VerifierInfraReason  string            `json:"verifier_infra_reason,omitempty"`
+	VerifierPassed       bool              `json:"verifier_passed"`
+	RegressionDetected   bool              `json:"regression_detected"`
+	ConstraintsSatisfied bool              `json:"constraints_satisfied"`
+	LogDigest            string            `json:"log_digest"`
+	FailureSummary       string            `json:"failure_summary,omitempty"`
 }
 
 // Verdict is the deterministic adjudication result for one trial attempt.
@@ -271,6 +274,9 @@ func validateEvidence(spec manifest.TrialSpec, rec runner.RunRecord, ev Evidence
 		return fmt.Sprintf("verifier skipped %d test cases", ev.SkippedCount)
 	}
 	for _, req := range spec.ExistingTests {
+		if node, ok := ev.SelectorNodes[req]; ok && strings.HasPrefix(node, req+"::") && slices.Contains(ev.ExecutedCases, node) {
+			continue
+		}
 		if !slices.Contains(ev.ExecutedCases, req) {
 			return fmt.Sprintf("missing required existing test case %q", req)
 		}

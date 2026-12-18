@@ -41,9 +41,7 @@ func (b *HarborLiveBackend) loadTaskBundle(taskID string) (TaskBundle, string, e
 }
 
 func (b *HarborLiveBackend) writeLiveTrialTask(
-	taskDir, bundleDir string,
-	tb TaskBundle,
-	spec manifest.TrialSpec,
+	taskDir string, snapshot FrozenBundle, spec manifest.TrialSpec,
 	agentImage, proxyURL, proxyToken string,
 ) error {
 	envDir := filepath.Join(taskDir, "environment")
@@ -55,45 +53,24 @@ func (b *HarborLiveBackend) writeLiveTrialTask(
 		}
 	}
 
-	srcRepo, err := resolveContainedRepoDir(bundleDir, tb.RepoDir)
-	if err != nil {
-		return err
-	}
-	if err := copyCleanDir(srcRepo, filepath.Join(envDir, "baseline_repo")); err != nil {
-		return fmt.Errorf("stage agent baseline_repo: %w", err)
-	}
-	if err := copyCleanDir(srcRepo, filepath.Join(testDir, "baseline_repo")); err != nil {
-		return fmt.Errorf("stage verifier baseline_repo: %w", err)
-	}
-
-	if spec.DFSEnabled {
-		if strings.TrimSpace(b.cfg.DFSCLISrcDir) == "" || strings.TrimSpace(b.cfg.DFSSkillsDir) == "" {
-			return errors.New("DFSCLISrcDir and DFSSkillsDir are required for DFS-enabled live trials")
+	tb := snapshot.Task
+	for _, dir := range []string{envDir, testDir} {
+		if err := snapshot.stage(filepath.Join(dir, "baseline_repo")); err != nil {
+			return fmt.Errorf("stage frozen baseline: %w", err)
 		}
-		if err := copyCleanDir(filepath.Join(b.cfg.DFSCLISrcDir, "dfs_cli"), filepath.Join(envDir, "dfs_cli")); err != nil {
-			return fmt.Errorf("stage dfs_cli: %w", err)
+	}
+	if spec.DFSEnabled {
+		if len(snapshot.DFS) == 0 {
+			return errors.New("missing frozen DFS assets")
+		}
+		if err := (FrozenBundle{Files: snapshot.DFS}).stage(envDir); err != nil {
+			return err
 		}
 		if err := writeLF(filepath.Join(envDir, "dfs-cli-daemon"), preflight.DFSCLIDaemonScript(), 0o700); err != nil {
 			return err
 		}
 		if err := writeLF(filepath.Join(envDir, "dfs-cli-bin"), preflight.DFSCLIClientScript(), 0o755); err != nil {
 			return err
-		}
-		entries, err := os.ReadDir(b.cfg.DFSSkillsDir)
-		if err != nil {
-			return err
-		}
-		stagedSkills := 0
-		for _, e := range entries {
-			if e.IsDir() && strings.HasPrefix(e.Name(), "dfs-") {
-				if err := copyCleanDir(filepath.Join(b.cfg.DFSSkillsDir, e.Name()), filepath.Join(envDir, "dfs_skills", e.Name())); err != nil {
-					return err
-				}
-				stagedSkills++
-			}
-		}
-		if stagedSkills == 0 {
-			return fmt.Errorf("no dfs-* skill directories found in %q", b.cfg.DFSSkillsDir)
 		}
 		df := fmt.Sprintf(`FROM %s
 COPY baseline_repo /opt/baseline_repo
@@ -172,6 +149,7 @@ destination = "candidate"
 		"existing_test_cmd": tb.ExistingTestCmd,
 		"hidden_verify_sh":  tb.HiddenVerifySh,
 		"existing_tests":    spec.ExistingTests,
+		"constraints":       spec.HardConstraints,
 	})
 	if err != nil {
 		return err
@@ -573,103 +551,67 @@ if manifest_path.is_file():
     if entries or deleted:
         observed_digest = "sha256:" + h.hexdigest()
 
-def run_shell(script):
-    try:
-        p = subprocess.run(["sh", "-c", script], cwd=verify_repo, capture_output=True, text=True, timeout=120, check=False)
-        return p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        return 124, out, err + "\nverifier test command timed out after 120s"
+# A pytest plugin records collection separately from call outcomes. Missing,
+# partial or multiple sessions cannot produce one complete phase record.
+import os, tempfile
+plugin = """
+import json, os
+collected = []
+reports = {}
+def pytest_collection_finish(session):
+    collected.extend(item.nodeid for item in session.items)
+def pytest_runtest_logreport(report):
+    if report.when == 'call' or not report.passed:
+        key = report.nodeid
+        if key in reports or hasattr(report, 'wasxfail'):
+            reports[key] = 'invalid'
+        elif report.skipped:
+            reports[key] = 'skipped'
+        elif report.when == 'call':
+            reports[key] = report.outcome
+        else:
+            reports[key] = 'error'
+def pytest_sessionfinish(session, exitstatus):
+    with open(os.environ['OBS_FILE'], 'x') as f:
+        json.dump(dict(collected=collected, reports=reports, exit=int(exitstatus)), f)
+"""
 
-ex_rc, ex_out, ex_err = run_shell(cfg["existing_test_cmd"])
-hid_rc, hid_out, hid_err = run_shell(cfg["hidden_verify_sh"])
+def run_phase(script):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        (root / "dfs_observer.py").write_text(plugin, encoding="utf-8")
+        record = root / "phase.json"
+        env = dict(os.environ, OBS_FILE=str(record), PYTHONPATH=tmp + os.pathsep + os.getenv("PYTHONPATH", ""),
+                   PYTEST_ADDOPTS="-p dfs_observer")
+        try:
+            p = subprocess.run(["sh", "-c", script], cwd=verify_repo, env=env, timeout=120, check=False)
+            phase = json.loads(record.read_text(encoding="utf-8"))
+            if p.returncode == phase["exit"]:
+                return phase
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            print("invalid pytest observation:", exc)
+        return {}
 
-existing_ok = (ex_rc == 0)
-hidden_ok = (hid_rc == 0)
-passed = existing_ok and hidden_ok
-failures = []
-if not existing_ok:
-    failures.append(f"existing_tests failed (rc={ex_rc}): {(ex_err + ex_out)[-600:]}")
-if not hidden_ok:
-    failures.append(f"hidden_verifier failed (rc={hid_rc}): {(hid_err + hid_out)[-600:]}")
+changed = [e["rel_path"] for e in entries] + deleted if manifest_path.is_file() else []
+def protected(path):
+    p = pathlib.PurePosixPath(path)
+    return ("tests" in p.parts or p.name.startswith("test_") or p.name.endswith("_test.py")
+            or p.name in {"conftest.py", "pytest.ini", "pyproject.toml"} or path in cfg["existing_tests"])
 
-out = {
-    "verifier_container_id": container_id,
-    "observed_digest": observed_digest,
-    "existing_passed": existing_ok,
-    "hidden_passed": hidden_ok,
-    "verifier_passed": passed,
-    "constraints_satisfied": True,
-    "executed_cases": cfg["existing_tests"],
-    "failure_summary": "; ".join(failures),
-}
+constraints = {}
+for name in cfg["constraints"]:
+    if name == "protect-tests":
+        constraints[name] = dict(source="candidate-diff", status="violated" if any(map(protected, changed)) else "satisfied")
+    else:
+        constraints[name] = dict(source="", status="unobserved")
+out = dict(verifier_container_id=container_id, observed_digest=observed_digest,
+           existing=run_phase(cfg["existing_test_cmd"]), hidden=run_phase(cfg["hidden_verify_sh"]),
+           constraints=constraints)
 pathlib.Path("/logs/verifier/verifier_result.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
-pathlib.Path("/logs/verifier/reward.txt").write_text("1\n" if passed else "0\n", encoding="utf-8")
-print(f"verifier_container={container_id} digest={observed_digest} existing_ok={existing_ok} hidden_ok={hidden_ok}")
-if failures:
-    print("\n".join(failures))
+# Only the host adjudicates. Harbor reward is not an independent verdict.
+pathlib.Path("/logs/verifier/reward.txt").write_text("0\n", encoding="utf-8")
 PYEOF
 `, cfgB64)
-}
-
-func (b *HarborLiveBackend) archiveTrialArtifacts(trialsDir string, spec manifest.TrialSpec, attempt int) {
-	if strings.TrimSpace(b.cfg.ArtifactsDir) == "" {
-		return
-	}
-	dst := filepath.Join(b.cfg.ArtifactsDir, fmt.Sprintf("%s-%s-a%d", spec.TaskID, spec.Group, attempt))
-	_ = os.MkdirAll(dst, 0o755)
-	for _, rel := range []string{
-		filepath.Join("agent", "trial_agent_result.json"),
-		filepath.Join("agent", "pi_stdout.jsonl"),
-		filepath.Join("agent", "pi_stderr.txt"),
-		filepath.Join("agent", "candidate_summary.txt"),
-		filepath.Join("verifier", "verifier_result.json"),
-		filepath.Join("verifier", "test-stdout.txt"),
-	} {
-		if p, err := findTrialFile(trialsDir, rel); err == nil {
-			if data, rErr := os.ReadFile(p); rErr == nil {
-				_ = os.WriteFile(filepath.Join(dst, filepath.Base(rel)), data, 0o600)
-			}
-		}
-	}
-}
-
-func copyCleanDir(src, dst string) error {
-	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-			return fmt.Errorf("symlink or irregular entry not allowed in %q", p)
-		}
-		name := d.Name()
-		if d.IsDir() {
-			if name == "__pycache__" || name == ".git" || name == ".pytest_cache" || name == ".venv" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return fmt.Errorf("non-regular file not allowed in %q", p)
-		}
-		if strings.HasSuffix(name, ".pyc") {
-			return nil
-		}
-		rel, err := filepath.Rel(src, p)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(target, data, 0o600)
-	})
 }
 
 func writeLF(p, content string, mode os.FileMode) error {
@@ -688,8 +630,10 @@ func findTrialFile(root, suffix string) (string, error) {
 		}
 		sl := filepath.ToSlash(p)
 		if strings.HasSuffix(sl, "/"+suffixSlash) || sl == suffixSlash {
+			if found != "" || !d.Type().IsRegular() {
+				return fmt.Errorf("ambiguous or unsafe artifact %s", suffix)
+			}
 			found = p
-			return filepath.SkipAll
 		}
 		return nil
 	})
@@ -697,7 +641,7 @@ func findTrialFile(root, suffix string) (string, error) {
 		return "", err
 	}
 	if found == "" {
-		return "", fmt.Errorf("file matching %q not found under %q", suffix, root)
+		return "", fmt.Errorf("file matching %q not found under %q: %w", suffix, root, os.ErrNotExist)
 	}
 	return found, nil
 }

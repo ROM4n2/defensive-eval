@@ -454,9 +454,9 @@ func TestExperimentBoundedRetryOnlyOnRetryableInfraError(t *testing.T) {
 }
 
 type failingKeyIssuer struct {
-	calls        int
-	failAfter    int
-	err          error
+	calls     int
+	failAfter int
+	err       error
 }
 
 func (f *failingKeyIssuer) Issue(_ context.Context, req KeyRequest) (EphemeralKey, error) {
@@ -533,7 +533,7 @@ func TestExperimentAuditRegressions(t *testing.T) {
 		}
 		cand := "sha256:ok-" + string(spec.Group)
 		return TrialExecution{
-			Executor: &simExecutor{obs: obs, res: runner.ProcessResult{Outcome: runner.OutcomeCompleted, CandidateDigest: cand}},
+			Executor:    &simExecutor{obs: obs, res: runner.ProcessResult{Outcome: runner.OutcomeCompleted, CandidateDigest: cand}},
 			UsageEvents: []budget.UsageEvent{{TrialKey: spec.TrialKey, RequestID: "ok", Stage: budget.StageAgent, ModelID: spec.Model.ModelID, InputTokens: 10}},
 			Evidence: verdict.Evidence{
 				TrialKey: spec.TrialKey, TaskID: spec.TaskID, Group: spec.Group, Attempt: attempt,
@@ -680,6 +680,17 @@ func TestHarborLiveBackendPropagatesDFSCLISourceVisibleLeak(t *testing.T) {
 		}
 	}
 
+	execRes := fakeLiveTrial(t, spec, []byte("{\"verifier_passed\":true}"))
+	obs, err := execRes.Executor.Probe(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Probe failed: %v", err)
+	}
+	if !obs.ForeignStateLeak {
+		t.Fatalf("expected ForeignStateLeak=true when trial agent reports dfs_cli_source_visible=true")
+	}
+}
+
+func fakeLiveTrial(t *testing.T, spec manifest.TrialSpec, verRaw []byte) TrialExecution {
 	tasksDir := t.TempDir()
 	bundleDir := filepath.Join(tasksDir, spec.TaskID)
 	repoDir := filepath.Join(bundleDir, "baseline_repo")
@@ -739,7 +750,7 @@ func TestHarborLiveBackendPropagatesDFSCLISourceVisibleLeak(t *testing.T) {
 				DFSCLIVersion:       "4.3.0",
 				DFSCLISourceVisible: true,
 			})
-			verRaw, _ := json.Marshal(liveVerifierResult{VerifierPassed: true})
+
 			_ = os.WriteFile(filepath.Join(agDir, "trial_agent_result.json"), agRaw, 0o600)
 			_ = os.WriteFile(filepath.Join(verDir, "verifier_result.json"), verRaw, 0o600)
 			return preflight.CommandResult{}, nil
@@ -751,19 +762,87 @@ func TestHarborLiveBackendPropagatesDFSCLISourceVisibleLeak(t *testing.T) {
 		BaseImage:    "dfs-eval-sandbox:pi-1.10.0",
 		GatewayHost:  "127.0.0.1",
 		TasksDir:     tasksDir,
+		ArtifactsDir: t.TempDir(),
 		DFSCLISrcDir: dfsSrc,
 		DFSSkillsDir: skillsDir,
 		CmdRunner:    fake,
 	})
+	f, err := FreezeBundle(manifest.TaskSpec{ID: spec.TaskID, PromptDigest: assetHash([]byte("fix bug")), HiddenVerifierHash: assetHash([]byte("echo ok"))}, BundleSource{tasksDir, b.cfg.BaseImage, dfsSrc, skillsDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.assets = map[string]admittedBundle{spec.TaskID: {f, f.Pin()}}
 	execRes, err := b.ExecuteTrial(context.Background(), spec, 1, EphemeralKey{Secret: "sk-test"})
 	if err != nil {
 		t.Fatalf("ExecuteTrial failed: %v", err)
 	}
-	obs, err := execRes.Executor.Probe(context.Background(), spec)
+	return execRes
+}
+
+func TestLiveObservedEvidence(t *testing.T) {
+	trials, err := manifest.Compile(formalTestManifest(t))
 	if err != nil {
-		t.Fatalf("Probe failed: %v", err)
+		t.Fatal(err)
 	}
-	if !obs.ForeignStateLeak {
-		t.Fatalf("expected ForeignStateLeak=true when trial agent reports dfs_cli_source_visible=true")
+	s := trials[0]
+	s.ExistingTests = []string{"test_a.py"}
+	s.HardConstraints = []string{"protect-tests"}
+	r := runner.RunRecord{TrialKey: s.TrialKey, ExperimentDigest: s.ExperimentDigest, TaskDigest: s.TaskDigest, TaskID: s.TaskID, Group: s.Group, Repeat: s.Repeat, Attempt: 1, AttestationPassed: true, PromptDelivered: true, TerminalRecorded: true, CandidateDigest: "digest", Outcome: runner.OutcomeCompleted}
+	b := budget.Settlement{TrialKey: s.TrialKey, BudgetTimeoutMS: s.Budget.TimeoutSeconds * 1000, BudgetMaxCostNanoUSD: s.Budget.MaxCostNanoUSD, UsageComplete: true}
+	phase := func(id, status string, exit int) any {
+		return map[string]any{"exit": exit, "collected": []string{id}, "reports": map[string]string{id: status}}
+	}
+	for _, tc := range []struct {
+		name string
+		want verdict.Status
+	}{
+		{"configured", verdict.StatusInfraError}, {"empty", verdict.StatusInfraError}, {"other", verdict.StatusInfraError}, {"skip", verdict.StatusInfraError}, {"missing", verdict.StatusInfraError}, {"source", verdict.StatusInfraError}, {"failed", verdict.StatusTaskFailed}, {"violation", verdict.StatusTaskFailed}, {"valid", verdict.StatusSuccess},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := map[string]string{"source": "candidate-diff", "status": "satisfied"}
+			v := map[string]any{"verifier_container_id": "independent", "observed_digest": "digest", "verifier_passed": true, "existing_passed": true, "constraints_satisfied": true, "executed_cases": s.ExistingTests,
+				"existing": phase("test_a.py::test_one", "passed", 0), "hidden": phase("test_secret.py::test_hidden", "passed", 0), "constraints": map[string]any{"protect-tests": c}}
+			switch tc.name {
+			case "configured":
+				delete(v, "existing")
+				delete(v, "hidden")
+			case "empty":
+				v["existing"] = map[string]int{"exit": 0}
+			case "other":
+				v["existing"] = phase("test_ab.py::test_one", "passed", 0)
+			case "skip":
+				v["existing"] = phase("test_a.py::test_one", "skipped", 0)
+			case "missing":
+				delete(v, "hidden")
+			case "source":
+				delete(c, "source")
+			case "failed":
+				v["hidden"] = phase("test_secret.py::test_hidden", "failed", 1)
+			case "violation":
+				c["status"] = "violated"
+			}
+			raw, err := json.Marshal(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ev := fakeLiveTrial(t, s, raw).Evidence
+			if got := verdict.Decide(s, r, b, ev); got.Status != tc.want {
+				t.Fatalf("expected %s, got %s: %s", tc.want, got.Status, got.PrimaryReason)
+			}
+			if tc.name == "configured" {
+				for outcome, want := range map[runner.RunOutcome]verdict.Status{runner.OutcomeGateBlocked: verdict.StatusGateBlocked, runner.OutcomeHumanRequired: verdict.StatusHumanRequired, runner.OutcomeTimeout: verdict.StatusBudgetExceeded} {
+					rec := r
+					rec.Outcome = outcome
+					missing := ev
+					missing.CandidateDigest = ""
+					if got := verdict.Decide(s, rec, b, missing); got.Status != want {
+						t.Fatalf("%s: expected %s, got %s", outcome, want, got.Status)
+					}
+				}
+			}
+			if tc.name == "valid" && (ev.TotalExecuted != 2 || ev.ExecutedCases[0] != "test_a.py::test_one") {
+				t.Fatalf("not observed: %+v", ev)
+			}
+		})
 	}
 }

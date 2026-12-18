@@ -83,6 +83,7 @@ type CounterexampleReport struct {
 
 // Report is the environment-bound M6 admission report emitted by `dfs-eval preflight`.
 type Report struct {
+	BundlePins        map[string]string                        `json:"bundle_pins,omitempty"`
 	SchemaVersion     string                                   `json:"schema_version"`
 	ExperimentDigest  string                                   `json:"experiment_digest"`
 	EnvironmentDigest string                                   `json:"environment_digest"`
@@ -329,12 +330,12 @@ func VerifyEvaluatorCounterexamples(spec manifest.TrialSpec) CounterexampleRepor
 	// 4. Missing usage must yield INFRA_ERROR (never SUCCESS).
 	incompleteSet, setErr := budget.Settle(spec, []budget.UsageEvent{
 		{
-			TrialKey:    spec.TrialKey,
-			RequestID:   "ce-req-1",
-			Stage:       budget.StageAgent,
-			ModelID:     spec.Model.ModelID,
+			TrialKey:     spec.TrialKey,
+			RequestID:    "ce-req-1",
+			Stage:        budget.StageAgent,
+			ModelID:      spec.Model.ModelID,
 			MissingUsage: true,
-			DurationMS:  100,
+			DurationMS:   100,
 		},
 	})
 	vMissingUsage := verdict.Decide(spec, baseRec, incompleteSet, baseEv)
