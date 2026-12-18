@@ -1,0 +1,265 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"dfs-eval/internal/infra/sandbox"
+	"dfs-eval/internal/infra/store"
+)
+
+// ScoreRequest describes one isolated verification execution.
+type ScoreRequest struct {
+	Task           Task
+	CandidatePatch []byte
+	Image          string
+	Timeout        time.Duration
+	MemoryMB       int
+	CPUs           string
+	Name           string
+}
+
+// ScoreResult captures the verifier outcome without coupling to any Agent run.
+type ScoreResult struct {
+	Status            string
+	ExitCode          int
+	Output            string
+	DurationMS        int64
+	VerifierContainer string
+}
+
+// Scorer evaluates a candidate patch against a frozen Task.
+type Scorer interface {
+	Name() string
+	Score(ctx context.Context, req ScoreRequest) (ScoreResult, error)
+}
+
+// ContainerScorer runs Task.VerifyCmd inside a fresh --network=none Verifier container.
+type ContainerScorer struct {
+	Sandbox sandbox.Runner
+	Label   string
+}
+
+func (c ContainerScorer) Name() string {
+	if strings.TrimSpace(c.Label) != "" {
+		return c.Label
+	}
+	return "container-verify"
+}
+
+// Score materializes baseline + candidate.patch + hidden/ + verify in temp dirs and executes with NetworkNone.
+func (c ContainerScorer) Score(ctx context.Context, req ScoreRequest) (ScoreResult, error) {
+	if c.Sandbox == nil {
+		return ScoreResult{}, Permanent(errors.New("scorer sandbox is nil"))
+	}
+	tmpRoot, err := os.MkdirTemp("", "dfs-verify-*")
+	if err != nil {
+		return ScoreResult{}, err
+	}
+	defer func() { _ = os.RemoveAll(tmpRoot) }()
+
+	wsDir := filepath.Join(tmpRoot, "workspace")
+	verifyDir := filepath.Join(tmpRoot, "verify")
+	if err := req.Task.MaterializeVerifier(wsDir, verifyDir, req.CandidatePatch); err != nil {
+		return ScoreResult{Status: StatusFailed, Output: err.Error()}, nil
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = 3 * time.Minute
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = fmt.Sprintf("verify-%s-%d", sanitizeName(req.Task.ID), time.Now().UnixNano())
+	} else if !strings.HasPrefix(name, "verify-") {
+		name = "verify-" + name
+	}
+
+	started := time.Now()
+	cRes, runErr := c.Sandbox.Run(ctx, sandbox.ContainerSpec{
+		Name:      name,
+		Image:     req.Image,
+		WorkDir:   "/workspace",
+		Command:   req.Task.VerifyCmd,
+		Mounts:    []sandbox.Mount{{HostDir: wsDir, ContainerDir: "/workspace", ReadOnly: false}, {HostDir: verifyDir, ContainerDir: "/verify", ReadOnly: true}},
+		Network:   sandbox.NetworkNone,
+		MemoryMB:  req.MemoryMB,
+		CPUs:      req.CPUs,
+		Timeout:   timeout,
+	})
+	durMS := max(int64(1), time.Since(started).Milliseconds())
+	output := combineOutput(cRes.Stdout, cRes.Stderr)
+
+	if errors.Is(runErr, sandbox.ErrTimeout) || cRes.TimedOut {
+		return ScoreResult{
+			Status:            StatusTimeout,
+			ExitCode:          cRes.ExitCode,
+			Output:            output,
+			DurationMS:        durMS,
+			VerifierContainer: cRes.ContainerName,
+		}, nil
+	}
+	if errors.Is(runErr, sandbox.ErrInvalidSpec) || errors.Is(runErr, sandbox.ErrImageDrift) || errors.Is(runErr, sandbox.ErrCleanupFailed) {
+		return ScoreResult{
+			Status:            StatusInfraError,
+			ExitCode:          cRes.ExitCode,
+			Output:            output + "\n" + runErr.Error(),
+			DurationMS:        durMS,
+			VerifierContainer: cRes.ContainerName,
+		}, Permanent(runErr)
+	}
+	if cRes.ExitCode == 0 && runErr == nil {
+		return ScoreResult{
+			Status:            StatusPassed,
+			ExitCode:          0,
+			Output:            output,
+			DurationMS:        durMS,
+			VerifierContainer: cRes.ContainerName,
+		}, nil
+	}
+	return ScoreResult{
+		Status:            StatusFailed,
+		ExitCode:          cRes.ExitCode,
+		Output:            output,
+		DurationMS:        durMS,
+		VerifierContainer: cRes.ContainerName,
+	}, nil
+}
+
+// VerifyTaskReport summarizes a baseline-vs-gold task self-proof.
+type VerifyTaskReport struct {
+	TaskID         string
+	TaskDigest     string
+	BaselineStatus string
+	GoldStatus     string
+	BaselineOutput string
+	GoldOutput     string
+	Passed         bool
+}
+
+// VerifyTask proves a task pack is valid: empty baseline MUST fail and gold.patch MUST pass.
+func VerifyTask(ctx context.Context, sb sandbox.Runner, task Task, image string, timeout time.Duration) (VerifyTaskReport, error) {
+	rep := VerifyTaskReport{TaskID: task.ID, TaskDigest: task.Digest}
+	if len(task.GoldPatch) == 0 {
+		return rep, Permanent(fmt.Errorf("%w: task %s missing gold.patch", ErrTaskVerifyFailed, task.ID))
+	}
+	scorer := ContainerScorer{Sandbox: sb, Label: "verify-task"}
+	baseRes, err := scorer.Score(ctx, ScoreRequest{Task: task, CandidatePatch: nil, Image: image, Timeout: timeout, Name: "verify-base-" + sanitizeName(task.ID)})
+	if err != nil {
+		return rep, err
+	}
+	rep.BaselineStatus = baseRes.Status
+	rep.BaselineOutput = baseRes.Output
+	if baseRes.Status != StatusFailed {
+		return rep, Permanent(fmt.Errorf("%w: task %s baseline did not fail (status=%s)", ErrTaskVerifyFailed, task.ID, baseRes.Status))
+	}
+	goldRes, err := scorer.Score(ctx, ScoreRequest{Task: task, CandidatePatch: task.GoldPatch, Image: image, Timeout: timeout, Name: "verify-gold-" + sanitizeName(task.ID)})
+	if err != nil {
+		return rep, err
+	}
+	rep.GoldStatus = goldRes.Status
+	rep.GoldOutput = goldRes.Output
+	if goldRes.Status != StatusPassed {
+		return rep, Permanent(fmt.Errorf("%w: task %s gold.patch did not pass (status=%s): %s", ErrTaskVerifyFailed, task.ID, goldRes.Status, goldRes.Output))
+	}
+	rep.Passed = true
+	return rep, nil
+}
+
+// RescoreOptions configures offline re-scoring of archived candidate patches.
+type RescoreOptions struct {
+	ScorerName string
+	Image      string
+	Timeout    time.Duration
+	TaskFilter string
+	Variant    string
+}
+
+// Rescore re-runs verification on archived candidate.patch blobs with ZERO LLM/meter calls
+// and appends immutable RescoreRecord rows without mutating original trials or charges.
+func Rescore(ctx context.Context, st *store.Store, sb sandbox.Runner, tasks map[string]Task, runID string, opts RescoreOptions) ([]store.RescoreRecord, error) {
+	snap, err := st.LoadRun(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	scorer := ContainerScorer{Sandbox: sb, Label: opts.ScorerName}
+	var out []store.RescoreRecord
+	for _, tr := range snap.Trials {
+		if opts.TaskFilter != "" && tr.TaskID != opts.TaskFilter {
+			continue
+		}
+		if opts.Variant != "" && tr.Variant != opts.Variant {
+			continue
+		}
+		task, ok := tasks[tr.TaskID]
+		if !ok {
+			return out, Permanent(fmt.Errorf("%w: task %q not loaded for rescore", ErrTaskInvalid, tr.TaskID))
+		}
+		var patch []byte
+		if tr.PatchDigest != "" {
+			patch, err = st.GetBlob(tr.PatchDigest)
+			if err != nil {
+				return out, fmt.Errorf("load candidate.patch blob %s: %w", tr.PatchDigest, err)
+			}
+		}
+		sRes, sErr := scorer.Score(ctx, ScoreRequest{
+			Task:           task,
+			CandidatePatch: patch,
+			Image:          opts.Image,
+			Timeout:        opts.Timeout,
+			Name:           fmt.Sprintf("verify-rescore-%s-%s-r%d", sanitizeName(tr.TaskID), sanitizeName(tr.Variant), tr.Repeat),
+		})
+		reason := ""
+		if sErr != nil {
+			reason = sErr.Error()
+		} else if sRes.Status != StatusPassed {
+			reason = firstLine(sRes.Output)
+		}
+		outDigest, _ := st.PutBlob([]byte(sRes.Output))
+		rec := store.RescoreRecord{
+			RunID:                runID,
+			TaskID:               tr.TaskID,
+			Variant:              tr.Variant,
+			Repeat:               tr.Repeat,
+			ScorerName:           scorer.Name(),
+			Status:               sRes.Status,
+			FailureReason:        reason,
+			VerifierOutputDigest: outDigest,
+			DurationMS:           sRes.DurationMS,
+			CreatedAt:            time.Now().UTC(),
+		}
+		if err := st.RecordRescore(ctx, rec); err != nil {
+			return out, err
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+func combineOutput(stdout, stderr string) string {
+	out := strings.TrimSpace(stdout)
+	errS := strings.TrimSpace(stderr)
+	if out == "" {
+		return errS
+	}
+	if errS == "" {
+		return out
+	}
+	return out + "\n--- stderr ---\n" + errS
+}
+
+func firstLine(s string) string {
+	for _, ln := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		if t := strings.TrimSpace(ln); t != "" {
+			if len(t) > 200 {
+				return t[:200]
+			}
+			return t
+		}
+	}
+	return ""
+}
