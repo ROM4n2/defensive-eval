@@ -107,10 +107,44 @@ func LoadEvalConfig(path string) (EvalConfig, error) {
 	default:
 		return EvalConfig{}, fmt.Errorf("unsupported upstream mode %q (want auto|direct|magpie)", cfg.Upstream)
 	}
-	if cfg.Repeats <= 0 {
+	if cfg.Retries < 0 {
+		return EvalConfig{}, fmt.Errorf("retries must be >= 0, got %d", cfg.Retries)
+	}
+	if cfg.Repeats < 0 {
+		return EvalConfig{}, fmt.Errorf("repeats must be >= 0, got %d", cfg.Repeats)
+	}
+	if cfg.Jobs < 0 {
+		return EvalConfig{}, fmt.Errorf("jobs must be >= 0, got %d", cfg.Jobs)
+	}
+	if cfg.MemoryMB < 0 {
+		return EvalConfig{}, fmt.Errorf("memory_mb must be >= 0, got %d", cfg.MemoryMB)
+	}
+	seenTasks := map[string]bool{}
+	for _, t := range cfg.Tasks {
+		id := filepath.Base(cfg.resolvePath(strings.TrimSpace(t)))
+		if strings.TrimSpace(t) == "" || id == "" || id == "." {
+			return EvalConfig{}, fmt.Errorf("invalid task path %q", t)
+		}
+		if seenTasks[id] {
+			return EvalConfig{}, fmt.Errorf("duplicate task id %q", id)
+		}
+		seenTasks[id] = true
+	}
+	seenVariants := map[string]bool{}
+	for _, v := range cfg.Variants {
+		name := strings.TrimSpace(v.Name)
+		if name == "" {
+			return EvalConfig{}, errors.New("variant missing name")
+		}
+		if seenVariants[name] {
+			return EvalConfig{}, fmt.Errorf("duplicate variant name %q", name)
+		}
+		seenVariants[name] = true
+	}
+	if cfg.Repeats == 0 {
 		cfg.Repeats = 1
 	}
-	if cfg.Jobs <= 0 {
+	if cfg.Jobs == 0 {
 		cfg.Jobs = 1
 	}
 	return cfg, nil
@@ -201,13 +235,17 @@ func LoadAgent(ref, baseDir string) (engine.AgentSpec, error) {
 	if ref == "" {
 		return engine.AgentSpec{}, errors.New("agent reference is empty")
 	}
-	candidates := []string{ref}
-	if !filepath.IsAbs(ref) && baseDir != "" {
-		candidates = append(candidates,
+	var candidates []string
+	if filepath.IsAbs(ref) {
+		candidates = []string{ref}
+	} else if baseDir != "" {
+		candidates = []string{
 			filepath.Join(baseDir, filepath.FromSlash(ref)),
 			filepath.Join(baseDir, "agents", ref+".yaml"),
 			filepath.Join(baseDir, "agents", ref+".yml"),
-		)
+		}
+	} else {
+		candidates = []string{ref}
 	}
 	for _, p := range candidates {
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {

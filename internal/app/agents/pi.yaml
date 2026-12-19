@@ -1,18 +1,20 @@
 name: pi
 protocol: openai-chat
 base_url_suffix: /v1
-default_model: claude-sonnet-4-6
+default_model: gpt-4o
 command:
   - pi
   - -p
   - "{{PROMPT}}"
+  - --provider
+  - dfs-eval
   - --model
   - "{{MODEL}}"
   - --no-session
 env:
   OPENAI_BASE_URL: "{{BASE_URL}}"
   OPENAI_API_KEY: "{{API_KEY}}"
-  PI_MODELS_CONFIG: /etc/dfs-eval/models.json
+  PI_CODING_AGENT_DIR: /etc/dfs-eval
 config_files:
   - container_path: /etc/dfs-eval/models.json
     template: |
@@ -21,6 +23,7 @@ config_files:
           "dfs-eval": {
             "baseUrl": "{{BASE_URL}}",
             "apiKey": "{{API_KEY}}",
+            "authHeader": true,
             "api": "openai-completions",
             "models": [{"id": "{{MODEL}}"}]
           }

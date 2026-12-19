@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -19,6 +20,7 @@ import (
 type stubSandbox struct {
 	agentCalls    int
 	verifierCalls int
+	failReason    string
 }
 
 func (s *stubSandbox) InspectImage(_ context.Context, _ string) (string, error) {
@@ -46,7 +48,11 @@ func (s *stubSandbox) Run(_ context.Context, spec sandbox.ContainerSpec) (sandbo
 		if strings.Contains(string(data), "return a + b") {
 			return sandbox.ContainerResult{ContainerName: spec.Name, ExitCode: 0, Stdout: "PASS"}, nil
 		}
-		return sandbox.ContainerResult{ContainerName: spec.Name, ExitCode: 1, Stdout: "FAIL: expected 5"}, nil
+		out := "FAIL: expected 5"
+		if s.failReason != "" {
+			out = s.failReason
+		}
+		return sandbox.ContainerResult{ContainerName: spec.Name, ExitCode: 1, Stdout: out}, nil
 	}
 	s.agentCalls++
 	var ws string
@@ -55,10 +61,13 @@ func (s *stubSandbox) Run(_ context.Context, spec sandbox.ContainerSpec) (sandbo
 			ws = m.HostDir
 		}
 	}
-	// Make a metered call through the host proxy.
-	base := strings.Replace(spec.Env["ANTHROPIC_BASE_URL"], "host.docker.internal", "127.0.0.1", 1)
-	if base == "" {
-		base = strings.Replace(spec.Env["OPENAI_BASE_URL"], "host.docker.internal", "127.0.0.1", 1)
+	if s.failReason != "" {
+		return sandbox.ContainerResult{ContainerName: spec.Name, ExitCode: 0}, nil
+	}
+	// Make a metered call through the Option A relay target port.
+	var base string
+	if spec.ProxyTargetPort > 0 {
+		base = "http://127.0.0.1:" + strconv.Itoa(spec.ProxyTargetPort)
 	}
 	apiKey := spec.Env["ANTHROPIC_API_KEY"]
 	if apiKey == "" {
@@ -66,8 +75,8 @@ func (s *stubSandbox) Run(_ context.Context, spec sandbox.ContainerSpec) (sandbo
 	}
 	if base != "" {
 		endpoint := base + "/v1/messages"
-		if strings.HasSuffix(base, "/v1") {
-			endpoint = base + "/chat/completions"
+		if strings.HasSuffix(spec.Env["OPENAI_BASE_URL"], "/v1") {
+			endpoint = base + "/v1/chat/completions"
 		}
 		req, _ := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(`{"model":"claude-sonnet-4-6"}`))
 		req.Header.Set("Authorization", "Bearer "+apiKey)

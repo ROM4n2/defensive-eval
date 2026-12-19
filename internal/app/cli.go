@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -120,9 +122,22 @@ func reorderFlags(args []string, valueFlags map[string]bool) []string {
 }
 
 func cmdInit(args []string, deps Deps) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(deps.Stderr)
+	force := fs.Bool("force", false, "overwrite existing starter files")
+	fs.Usage = func() {
+		fmt.Fprintln(deps.Stdout, "usage: dfs-eval init [--force] [dir]")
+		fmt.Fprintln(deps.Stdout, "  --force  overwrite existing starter files")
+	}
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
 	dir := "."
-	if len(args) > 0 {
-		dir = args[0]
+	if fs.NArg() > 0 {
+		dir = fs.Arg(0)
 	}
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
@@ -130,8 +145,10 @@ func cmdInit(args []string, deps Deps) error {
 	}
 	taskDir := filepath.Join(absDir, "tasks", "sample-add")
 	files := map[string]string{
-		filepath.Join(absDir, "eval.yaml"): `name: sample-eval
-image: python:3.12-slim
+		filepath.Join(absDir, "eval.yaml"): `# Build the sandbox image first:
+#   docker build -f docker/Dockerfile.sandbox -t dfs-eval-sandbox:latest .
+name: sample-eval
+image: dfs-eval-sandbox:latest
 tasks:
   - tasks/sample-add
 variants:
@@ -143,17 +160,24 @@ max_total_budget: "$2.00"
 repeats: 1
 jobs: 1
 `,
-		filepath.Join(taskDir, "prompt.md"):        "Fix the add(a, b) bug in calc.py so it returns a + b.\n",
-		filepath.Join(taskDir, "workspace", "calc.py"): "def add(a, b):\n    return a - b\n",
+		filepath.Join(taskDir, "prompt.md"):                "Fix the add(a, b) bug in calc.py so it returns a + b.\n",
+		filepath.Join(taskDir, "workspace", "calc.py"):     "def add(a, b):\n    return a - b\n",
 		filepath.Join(taskDir, "hidden", "test_hidden.py"): "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
-		filepath.Join(taskDir, "verify"):           "#!/bin/sh\npython3 -c \"import test_hidden; test_hidden.test_add()\"\n",
-		filepath.Join(taskDir, "gold.patch"):       "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n",
+		filepath.Join(taskDir, "verify"):                   "#!/bin/sh\npython3 -c \"import test_hidden; test_hidden.test_add()\"\n",
+		filepath.Join(taskDir, "gold.patch"):               "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n",
+	}
+	if !*force {
+		for p := range files {
+			if _, statErr := os.Stat(p); statErr == nil {
+				return fmt.Errorf("refusing to overwrite existing file %s (re-run with --force)", p)
+			}
+		}
 	}
 	for p, content := range files {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return err
 		}
-		mode := os.FileMode(0o600)
+		mode := os.FileMode(0o644)
 		if filepath.Base(p) == "verify" {
 			mode = 0o755
 		}
@@ -161,7 +185,13 @@ jobs: 1
 			return err
 		}
 	}
-	fmt.Fprintf(deps.Stdout, "Initialized %s\nNext: dfs-eval verify-task %s && dfs-eval run %s\n", absDir, filepath.Join("tasks", "sample-add"), "eval.yaml")
+	hintTask := filepath.Join(dir, "tasks", "sample-add")
+	hintEval := filepath.Join(dir, "eval.yaml")
+	if dir == "." {
+		hintTask = filepath.Join("tasks", "sample-add")
+		hintEval = "eval.yaml"
+	}
+	fmt.Fprintf(deps.Stdout, "Initialized %s\nNext: dfs-eval verify-task %s && dfs-eval run %s\n", absDir, hintTask, hintEval)
 	return nil
 }
 
@@ -197,16 +227,20 @@ func cmdRun(args []string, deps Deps) error {
 	if err != nil {
 		return err
 	}
-	variants, firstProto, err := loadVariants(cfg)
+	variants, _, err := loadVariants(cfg)
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	upstream := deps.Upstream
 	if upstream == nil {
-		upstream, err = resolveUpstream(ctx, cfg, firstProto)
+		variants, err = resolveVariantUpstreams(ctx, cfg, variants)
 		if err != nil {
 			return err
+		}
+		if len(variants) > 0 {
+			upstream = variants[0].Upstream
 		}
 	}
 	cat, err := meter.NewPriceCatalog(overrides, upstream)
@@ -231,7 +265,11 @@ func cmdRun(args []string, deps Deps) error {
 			case "preflight":
 				fmt.Fprintf(deps.Stderr, "[preflight] %s\n", ev.Message)
 			case "trial_done":
-				fmt.Fprintf(deps.Stderr, "[%s] %s / %s (r%d) $%s\n", ev.Status, ev.TaskID, ev.Variant, ev.Repeat, meter.FormatNanoUSD(ev.CostNanoUSD))
+				if ev.Status != engine.StatusPassed && ev.Message != "" {
+					fmt.Fprintf(deps.Stderr, "[%s] %s / %s (r%d) $%s — %s\n", ev.Status, ev.TaskID, ev.Variant, ev.Repeat, meter.FormatNanoUSD(ev.CostNanoUSD), ev.Message)
+				} else {
+					fmt.Fprintf(deps.Stderr, "[%s] %s / %s (r%d) $%s\n", ev.Status, ev.TaskID, ev.Variant, ev.Repeat, meter.FormatNanoUSD(ev.CostNanoUSD))
+				}
 			case "budget_stop":
 				fmt.Fprintf(deps.Stderr, "[budget_stop] %s / %s (r%d)\n", ev.TaskID, ev.Variant, ev.Repeat)
 			}
@@ -268,22 +306,27 @@ func cmdRun(args []string, deps Deps) error {
 	}
 	if *jsonOut {
 		return writeJSON(deps.Stdout, map[string]any{
-			"run_id":        report.Run.ID,
-			"status":        report.Run.Status,
-			"total_trials":  report.TotalTrials,
-			"passed_trials": report.PassedTrials,
-			"failed_trials": report.FailedTrials,
-			"error_trials":  report.ErrorTrials,
-			"total_cost_usd": meter.FormatNanoUSD(report.TotalCostNanoUSD),
-			"budget_stopped": report.BudgetStopped,
-			"image_digest":   report.ImageDigest,
+			"run_id":              report.Run.ID,
+			"status":              report.Run.Status,
+			"total_trials":        report.TotalTrials,
+			"passed_trials":       report.PassedTrials,
+			"failed_trials":       report.FailedTrials,
+			"error_trials":        report.ErrorTrials,
+			"total_cost_usd":      meter.FormatNanoUSD(report.TotalCostNanoUSD),
+			"unknown_cost_trials": report.UnknownCostTrials,
+			"budget_stopped":      report.BudgetStopped,
+			"image_digest":        report.ImageDigest,
 		})
 	}
-	snap, err := st.LoadRun(ctx, report.Run.ID)
+	snap, err := st.LoadRun(context.Background(), report.Run.ID)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(deps.Stdout, "Run: %s (%s)  Cost: $%s\n\n", report.Run.ID, report.Run.Status, meter.FormatNanoUSD(report.TotalCostNanoUSD))
+	costSuffix := ""
+	if report.UnknownCostTrials > 0 {
+		costSuffix = fmt.Sprintf(" (unknown cost trials: %d)", report.UnknownCostTrials)
+	}
+	fmt.Fprintf(deps.Stdout, "Run: %s (%s)  Cost: $%s%s\n\n", report.Run.ID, report.Run.Status, meter.FormatNanoUSD(report.TotalCostNanoUSD), costSuffix)
 	printVariantTable(deps.Stdout, engine.SummarizeVariants(snap))
 	return nil
 }
@@ -446,7 +489,9 @@ func cmdRescore(args []string, deps Deps) error {
 	}
 	defer st.Close()
 
-	rescores, err := engine.Rescore(context.Background(), st, deps.Sandbox, taskMap, runID, engine.RescoreOptions{
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	rescores, err := engine.Rescore(ctx, st, deps.Sandbox, taskMap, runID, engine.RescoreOptions{
 		ScorerName: *scorerName,
 		Image:      cfg.Image,
 		Timeout:    verifyDur,
@@ -480,7 +525,9 @@ func cmdVerifyTask(args []string, deps Deps) error {
 	if err != nil {
 		return err
 	}
-	rep, err := engine.VerifyTask(context.Background(), deps.Sandbox, task, *image, *timeout)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	rep, err := engine.VerifyTask(ctx, deps.Sandbox, task, *image, *timeout)
 	if *jsonOut {
 		_ = writeJSON(deps.Stdout, rep)
 		return err

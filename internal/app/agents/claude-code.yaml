@@ -10,7 +10,9 @@ command:
   - "{{MODEL}}"
   - --output-format
   - json
+  - --no-session-persistence
   - --dangerously-skip-permissions
 env:
   ANTHROPIC_BASE_URL: "{{BASE_URL}}"
   ANTHROPIC_API_KEY: "{{API_KEY}}"
+  IS_SANDBOX: "1"

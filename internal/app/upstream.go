@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"dfs-eval/internal/engine"
 	"dfs-eval/internal/infra/meter"
 )
 
@@ -62,4 +63,46 @@ func defaultAPIKeyForProtocol(protocol string) string {
 	default:
 		return os.Getenv("OPENAI_API_KEY")
 	}
+}
+
+func resolveVariantUpstreams(ctx context.Context, cfg EvalConfig, variants []engine.VariantSpec) ([]engine.VariantSpec, error) {
+	mode := strings.TrimSpace(cfg.Upstream)
+	if mode == "" {
+		mode = "auto"
+	}
+	useShared := mode == "magpie" ||
+		(mode == "auto" && cfg.BaseURL == "" && cfg.APIKeyEnv == "" && meter.DetectMagpie(ctx, cfg.MagpieBin, nil)) ||
+		strings.TrimSpace(cfg.BaseURL) != "" ||
+		strings.TrimSpace(cfg.APIKeyEnv) != ""
+	out := make([]engine.VariantSpec, len(variants))
+	copy(out, variants)
+	if useShared {
+		proto := ""
+		if len(out) > 0 {
+			proto = out[0].Agent.Protocol
+		}
+		up, err := resolveUpstream(ctx, cfg, proto)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			out[i].Upstream = up
+		}
+		return out, nil
+	}
+	byProto := map[string]meter.UpstreamProvider{}
+	for i := range out {
+		proto := strings.TrimSpace(out[i].Agent.Protocol)
+		up, ok := byProto[proto]
+		if !ok {
+			var err error
+			up, err = resolveUpstream(ctx, cfg, proto)
+			if err != nil {
+				return nil, fmt.Errorf("variant %q (%s): %w", out[i].Name, proto, err)
+			}
+			byProto[proto] = up
+		}
+		out[i].Upstream = up
+	}
+	return out, nil
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -81,26 +82,32 @@ func checkArchitecture(root string) []string {
 			return filepath.SkipDir
 		}
 
-		// Legacy monolith ban.
+		// Legacy monolith ban: match path prefixes, path segments, exact basenames, and filename stems.
 		for _, legacy := range forbiddenLegacyNames {
-			if slash == legacy || strings.HasPrefix(slash, legacy+"/") || filepath.Base(slash) == legacy {
+			if matchesForbiddenLegacy(slash, legacy) {
 				violations = append(violations, fmt.Sprintf("forbidden legacy path present: %s (matches %s)", slash, legacy))
 			}
 		}
 		if d.IsDir() {
 			return nil
 		}
-		if !strings.HasSuffix(slash, ".go") {
+
+		isGo := strings.HasSuffix(slash, ".go")
+		underInternal := strings.HasPrefix(slash, "internal/")
+		if !isGo && !underInternal {
 			return nil
 		}
 
-		// Magpie isolation guard.
 		raw, err := os.ReadFile(full)
 		if err != nil {
 			return err
 		}
+		// Magpie isolation guard (all .go files, plus non-.go assets under internal/).
 		if strings.Contains(strings.ToLower(string(raw)), "magpie") && !allowedMagpieFiles[slash] {
 			violations = append(violations, fmt.Sprintf("magpie leakage in disallowed file: %s", slash))
+		}
+		if !isGo {
+			return nil
 		}
 
 		// Layer import allowlist.
@@ -136,15 +143,48 @@ func TestThreeLayerArchitectureAndCompliance(t *testing.T) {
 	if violations := checkArchitecture("."); len(violations) > 0 {
 		t.Fatalf("ADR-0005 architecture violations:\n- %s", strings.Join(violations, "\n- "))
 	}
-	// Verify root main.go stays thin (< 50 lines).
-	raw, err := os.ReadFile("main.go")
-	if err != nil {
-		t.Fatalf("read main.go: %v", err)
-	}
-	lines := strings.Count(string(raw), "\n")
+	lines := countLines("main.go")
 	if lines >= 50 {
 		t.Fatalf("main.go must stay < 50 lines, got %d", lines)
 	}
+}
+
+func matchesForbiddenLegacy(slash, legacy string) bool {
+	if strings.Contains(legacy, "/") {
+		return slash == legacy || strings.HasPrefix(slash, legacy+"/")
+	}
+	base := filepath.Base(slash)
+	if base == legacy {
+		return true
+	}
+	if strings.Contains(legacy, ".") {
+		return false
+	}
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == legacy {
+			return true
+		}
+	}
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	stem = strings.TrimSuffix(stem, "_test")
+	return stem == legacy
+}
+
+func countLines(path string) int {
+	f, err := os.Open(path)
+	if err != nil {
+		return -1
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	n := 0
+	for sc.Scan() {
+		n++
+	}
+	if sc.Err() != nil {
+		return -1
+	}
+	return n
 }
 
 func TestArchitectureGuardCatchesSyntheticViolations(t *testing.T) {
@@ -185,5 +225,27 @@ func TestArchitectureGuardCatchesSyntheticViolations(t *testing.T) {
 	write(tmp4, "main.go", "package main\nimport _ \"dfs-eval/internal/infra/store\"\nfunc main() {}\n")
 	if v := checkArchitecture(tmp4); len(v) == 0 || !strings.Contains(strings.Join(v, " "), "forbidden import") {
 		t.Fatalf("expected main.go layer violation, got %v", v)
+	}
+
+	// 5. Non-.go magpie leakage under internal/.
+	tmp5 := t.TempDir()
+	write(tmp5, "internal/app/agents/x.yaml", "name: x\nenv:\n  MAGPIE_KEY: secret\n")
+	if v := checkArchitecture(tmp5); len(v) == 0 || !strings.Contains(strings.Join(v, " "), "magpie leakage") {
+		t.Fatalf("expected non-.go magpie leakage violation, got %v", v)
+	}
+
+	// 6. Legacy filename stem (harbor.go) inside an otherwise allowed package.
+	tmp6 := t.TempDir()
+	write(tmp6, "internal/engine/harbor.go", "package engine\n")
+	if v := checkArchitecture(tmp6); len(v) == 0 || !strings.Contains(strings.Join(v, " "), "harbor") {
+		t.Fatalf("expected legacy harbor.go stem violation, got %v", v)
+	}
+
+	// 7. 50-line main.go without trailing newline must fail line-count guard.
+	tmp7 := t.TempDir()
+	lines50 := strings.Repeat("// line\n", 49) + "// line50"
+	write(tmp7, "main.go", lines50)
+	if n := countLines(filepath.Join(tmp7, "main.go")); n != 50 {
+		t.Fatalf("countLines(50 lines, no trailing newline) = %d, want 50", n)
 	}
 }
