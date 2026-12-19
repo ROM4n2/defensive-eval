@@ -1,0 +1,31 @@
+--- a/rows.py
++++ b/rows.py
+@@ -1,5 +1,8 @@
++import csv
++from itertools import chain
++
++
+ def records(source):
+     lines = iter(source)
+-    header = next(lines, "").rstrip("\r\n").split(",")
+-    for line in lines:
+-        yield dict(zip(header, line.rstrip("\r\n").split(",")))
++    first = next(lines, "").removeprefix("\ufeff")
++    yield from csv.DictReader(chain([first], lines))
+--- a/exporter.py
++++ b/exporter.py
+@@ -5,6 +5,11 @@
+
+ def export(source, sink, neutralize=False):
+-    rows = list(records(source))
+-    for row in rows:
++    count = 0
++    for row in records(source):
++        if neutralize:
++            for name, value in row.items():
++                if value.startswith(("=", "+", "-", "@")):
++                    row[name] = "'" + value
++        count += 1
+         sink.write(json.dumps(row) + "\n")
+-    return len(rows)
++    return count

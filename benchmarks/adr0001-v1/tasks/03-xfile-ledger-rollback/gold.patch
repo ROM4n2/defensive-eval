@@ -1,0 +1,31 @@
+--- a/storage.py
++++ b/storage.py
+@@ -4,4 +4,11 @@
+         self.entries = []
+         self.requests = {}
++
++    def apply_batch(self, transfers):
++        staged = Store(self.balances)
++        for transfer in transfers:
++            staged.apply(transfer)
++        self.balances.update(staged.balances)
++        self.entries.extend(staged.entries)
+
+     def apply(self, transfer):
+--- a/service.py
++++ b/service.py
+@@ -1,8 +1,9 @@
+ def post(store, key, transfers):
+-    token = key.lower()
+-    if token in store.requests:
++    payload = tuple(transfers)
++    if key in store.requests:
++        if store.requests[key] != payload:
++            raise ValueError("key reused with different payload")
+         return False
+-    store.requests[token] = transfers
+-    for transfer in transfers:
+-        store.apply(transfer)
++    store.apply_batch(payload)
++    store.requests[key] = payload
+     return True

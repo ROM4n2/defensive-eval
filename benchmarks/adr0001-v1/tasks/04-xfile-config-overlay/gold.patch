@@ -1,0 +1,53 @@
+--- a/parser.py
++++ b/parser.py
+@@ -6,4 +6,4 @@
+
+ def load(defaults, text, env):
+-    overrides = {k: v for k, v in json.loads(text).items() if v}
++    overrides = json.loads(text)
+     return resolve(merge(defaults, overrides), env)
+--- a/merger.py
++++ b/merger.py
+@@ -1,8 +1,11 @@
++from copy import deepcopy
++
++
+ def merge(base, overrides):
+-    result = base.copy()
++    result = deepcopy(base)
+     for key, value in overrides.items():
+         if isinstance(value, dict) and isinstance(result.get(key), dict):
+-            result[key].update(value)
+-        elif value:
+-            result[key] = value
++            result[key] = merge(result[key], value)
++        else:
++            result[key] = deepcopy(value)
+     return result
+--- a/resolver.py
++++ b/resolver.py
+@@ -5,5 +5,23 @@
+     if isinstance(value, dict):
+         return {k: resolve(v, env) for k, v in value.items()}
++    if isinstance(value, list):
++        return [resolve(item, env) for item in value]
+     if isinstance(value, str):
+-        return re.sub(r"\$\{(\w+)\}", lambda m: env.get(m[1], ""), value)
++        return interpolate(value, env)
+     return value
++
++
++def interpolate(text, env):
++    # Resolve inner defaults first, keeping inserted environment strings opaque.
++    parts = [""]
++    names = []
++    for token in re.split(r"(\$\{[A-Z_][A-Z_0-9]*(?=:-|\})|:-|\})", text):
++        if re.fullmatch(r"\$\{[A-Z_][A-Z_0-9]*", token):
++            names.append(token[2:])
++            parts.append("")
++        elif token == "}" and names:
++            fallback = parts.pop().removeprefix(":-")
++            parts[-1] += env.get(names.pop()) or fallback
++        else:
++            parts[-1] += token
++    return parts[0]

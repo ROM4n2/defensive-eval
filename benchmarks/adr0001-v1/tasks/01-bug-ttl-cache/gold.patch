@@ -1,0 +1,34 @@
+--- a/cache.py
++++ b/cache.py
+@@ -9,6 +9,16 @@
+         self.data = OrderedDict()
+
++    def _expire(self, now):
++        for key, (_, deadline) in list(self.data.items()):
++            if deadline <= now:
++                del self.data[key]
++
+     def put(self, key, value, ttl):
+-        self.data[key] = (value, self.clock() + ttl)
++        now = self.clock()
++        self._expire(now)
++        self.data.pop(key, None)
++        if ttl <= 0:
++            return
++        self.data[key] = (value, now + ttl)
+         if len(self.data) > self.capacity:
+             self.data.popitem(last=False)
+@@ -25,9 +35,13 @@
+
+     def peek(self, key):
++        if key in self.data and self.data[key][1] <= self.clock():
++            del self.data[key]
+         return self.data.get(key, (None,))[0]
+
+     def items(self):
++        self._expire(self.clock())
+         return [(key, pair[0]) for key, pair in self.data.items()]
+
+     def __len__(self):
++        self._expire(self.clock())
+         return len(self.data)

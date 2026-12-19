@@ -1,0 +1,3 @@
+#!/bin/sh
+cd /workspace || exit 1
+PYTHONPATH=/workspace exec pytest -q tests test_accept.py

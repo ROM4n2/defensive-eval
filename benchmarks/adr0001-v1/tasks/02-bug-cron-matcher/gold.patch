@@ -1,0 +1,20 @@
+--- a/cron.py
++++ b/cron.py
+@@ -10,5 +10,5 @@
+             start = end = int(span)
+         step = int(stride or 1)
+-        values.update(n for n in range(start, end + 1) if n % step == 0)
++        values.update(range(start, end + 1, step))
+     return values
+
+@@ -17,7 +17,8 @@
+     minute, hour, dom, month, dow = expression.split()
+     day = when.day in expand(dom, 1, 31)
+-    weekday = when.isoweekday() % 7 in expand(dow, 0, 7)
++    weekday = when.isoweekday() % 7 in {d % 7 for d in expand(dow, 0, 7)}
++    calendar = (day or weekday) if "*" not in (dom, dow) else (day and weekday)
+     return (when.minute in expand(minute, 0, 59)
+             and when.hour in expand(hour, 0, 23)
+             and when.month in expand(month, 1, 12)
+-            and day and weekday)
++            and calendar)

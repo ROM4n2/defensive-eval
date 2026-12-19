@@ -1,0 +1,43 @@
+--- a/archive.py
++++ b/archive.py
+@@ -1,2 +1,4 @@
++import stat
++from shutil import copyfileobj
+ from pathlib import Path
+ from zipfile import ZipFile
+@@ -6,13 +8,29 @@
+     root = Path(root).resolve()
+     with ZipFile(source) as archive:
++        targets = {}
++        total = 0
+         for entry in archive.infolist():
+-            target = (root / entry.filename).resolve()
+-            if not str(target).startswith(str(root)):
+-                raise ValueError("outside destination")
+-            if entry.file_size > max_bytes:
+-                raise ValueError("large file")
++            path = Path(entry.filename)
++            if path.is_absolute() or ".." in path.parts or "\\" in entry.filename:
++                raise ValueError("invalid path")
++            if stat.S_ISLNK(entry.external_attr >> 16):
++                raise ValueError("link member")
++            target = root
++            for part in path.parts:
++                target /= part
++                if target.is_symlink():
++                    raise ValueError("link destination")
++            if target in targets:
++                raise ValueError("duplicate path")
++            targets[target] = entry
++            total += entry.file_size
++            if total > max_bytes:
++                raise ValueError("archive too large")
++
++        for target, entry in targets.items():
+             if entry.is_dir():
+                 target.mkdir(parents=True, exist_ok=True)
+             else:
+                 target.parent.mkdir(parents=True, exist_ok=True)
+-                target.write_bytes(archive.read(entry))
++                with archive.open(entry) as src, target.open("wb") as dst:
++                    copyfileobj(src, dst, 65536)
