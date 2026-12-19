@@ -541,7 +541,7 @@ async def handle(r, w):
                 except Exception:
                     pass
 async def main():
-    s = await asyncio.start_server(handle, "0.0.0.0", L)
+    s = await asyncio.start_server(handle, os.environ.get("DFS_RELAY_LISTEN_HOST", "0.0.0.0"), L)
     async with s:
         await s.serve_forever()
 asyncio.run(main())
@@ -554,7 +554,7 @@ net.createServer({allowHalfOpen: true}, (c) => {
   const x = () => { c.destroy(); u.destroy(); };
   c.on("error", x); u.on("error", x);
   c.pipe(u); u.pipe(c);
-}).listen(L, "0.0.0.0");
+}).listen(L, process.env.DFS_RELAY_LISTEN_HOST || "0.0.0.0");
 `
 
 func validateImageRef(ref string) bool {

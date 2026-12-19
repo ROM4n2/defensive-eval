@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -464,6 +464,14 @@ func TestDockerFilterEscapesDotsInContainerAndNetworkNames(t *testing.T) {
 	}
 }
 
+func TestRelayListenHostOverride(t *testing.T) {
+	for name, script := range map[string]string{"python": relayPython, "node": relayNode} {
+		if !strings.Contains(script, "DFS_RELAY_LISTEN_HOST") || !strings.Contains(script, "0.0.0.0") {
+			t.Errorf("%s relay must support DFS_RELAY_LISTEN_HOST with wildcard default", name)
+		}
+	}
+}
+
 func TestRelayLiveTCPHalfCloseAndConnectionClose(t *testing.T) {
 	py := findPythonBinary(t)
 	runRelaySmoke(t, "python", py, []string{"-c", relayPython})
@@ -474,20 +482,25 @@ func TestRelayLiveTCPHalfCloseAndConnectionClose(t *testing.T) {
 
 func findPythonBinary(t *testing.T) string {
 	t.Helper()
+	usable := func(path string) bool {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, path, "-c", "import asyncio").Run() == nil
+	}
 	for _, name := range []string{"python3", "python"} {
-		if p, err := exec.LookPath(name); err == nil {
+		if p, err := exec.LookPath(name); err == nil && usable(p) {
 			return p
 		}
 	}
 	if uv, err := exec.LookPath("uv"); err == nil {
 		out, err := exec.Command(uv, "python", "find").Output()
 		if err == nil {
-			if p := strings.TrimSpace(string(out)); p != "" {
+			if p := strings.TrimSpace(string(out)); p != "" && usable(p) {
 				return p
 			}
 		}
 	}
-	t.Fatalf("no python interpreter found on PATH or via uv python find")
+	t.Fatalf("no python interpreter with asyncio found on PATH or via uv python find")
 	return ""
 }
 
@@ -499,6 +512,23 @@ func freeLocalPort(t *testing.T) int {
 	}
 	defer ln.Close()
 	return ln.Addr().(*net.TCPAddr).Port
+}
+
+type relayStderr struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *relayStderr) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *relayStderr) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
 }
 
 func runRelaySmoke(t *testing.T, label, bin string, args []string) {
@@ -531,38 +561,55 @@ func runRelaySmoke(t *testing.T, label, bin string, args []string) {
 			}
 		}()
 
-		relayPort := freeLocalPort(t)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		cmd := exec.CommandContext(ctx, bin, args...)
-		cmd.Env = append(os.Environ(),
-			"DFS_RELAY_TARGET_HOST=127.0.0.1",
-			"DFS_RELAY_TARGET_PORT="+strconv.Itoa(halfLn.Addr().(*net.TCPAddr).Port),
-			"DFS_RELAY_LISTEN_PORT="+strconv.Itoa(relayPort),
-		)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		if err := cmd.Start(); err != nil {
-			t.Fatalf("start %s relay: %v", label, err)
-		}
-		t.Cleanup(func() {
-			cancel()
-			_ = cmd.Wait()
-		})
+		startRelay := func(phase, targetPort string) (string, *relayStderr) {
+			t.Helper()
+			port := strconv.Itoa(freeLocalPort(t))
+			addr := "127.0.0.1:" + port
+			ctx, cancel := context.WithCancel(t.Context())
+			cmd := exec.CommandContext(ctx, bin, args...)
+			cmd.Env = append(os.Environ(),
+				"DFS_RELAY_TARGET_HOST=127.0.0.1",
+				"DFS_RELAY_TARGET_PORT="+targetPort,
+				"DFS_RELAY_LISTEN_HOST=127.0.0.1",
+				"DFS_RELAY_LISTEN_PORT="+port,
+			)
+			stderr := new(relayStderr)
+			cmd.Stderr = stderr
+			if err := cmd.Start(); err != nil {
+				cancel()
+				t.Fatalf("start %s %s relay: %v", label, phase, err)
+			}
+			done := make(chan struct{})
+			var waitErr error
+			go func() {
+				waitErr = cmd.Wait()
+				close(done)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				<-done
+			})
 
-		relayAddr := fmt.Sprintf("127.0.0.1:%d", relayPort)
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			c, err := net.DialTimeout("tcp", relayAddr, 100*time.Millisecond)
-			if err == nil {
-				_ = c.Close()
-				break
+			deadline := time.Now().Add(15 * time.Second)
+			for {
+				c, lastDialErr := net.DialTimeout("tcp", addr, 500*time.Millisecond)
+				if lastDialErr == nil {
+					_ = c.Close()
+					return addr, stderr
+				}
+				select {
+				case <-done:
+					t.Fatalf("%s %s relay exited before listening on %s: state=%v wait=%v lastDialErr=%v stderr=%s", label, phase, addr, cmd.ProcessState, waitErr, lastDialErr, stderr.String())
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%s %s relay never listened on %s: state=running pid=%d lastDialErr=%v stderr=%s", label, phase, addr, cmd.Process.Pid, lastDialErr, stderr.String())
+				}
+				time.Sleep(25 * time.Millisecond)
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("%s relay never listened on %s: %s", label, relayAddr, stderr.String())
-			}
-			time.Sleep(25 * time.Millisecond)
 		}
+
+		relayAddr, stderr := startRelay("tcp", strconv.Itoa(halfLn.Addr().(*net.TCPAddr).Port))
 
 		conn, err := net.DialTimeout("tcp", relayAddr, 2*time.Second)
 		if err != nil {
@@ -595,37 +642,7 @@ func runRelaySmoke(t *testing.T, label, bin string, args []string) {
 		}))
 		defer httpSrv.Close()
 		_, httpPortStr, _ := net.SplitHostPort(strings.TrimPrefix(httpSrv.URL, "http://"))
-		httpRelayPort := freeLocalPort(t)
-		ctx2, cancel2 := context.WithCancel(t.Context())
-		defer cancel2()
-		cmd2 := exec.CommandContext(ctx2, bin, args...)
-		cmd2.Env = append(os.Environ(),
-			"DFS_RELAY_TARGET_HOST=127.0.0.1",
-			"DFS_RELAY_TARGET_PORT="+httpPortStr,
-			"DFS_RELAY_LISTEN_PORT="+strconv.Itoa(httpRelayPort),
-		)
-		var stderr2 bytes.Buffer
-		cmd2.Stderr = &stderr2
-		if err := cmd2.Start(); err != nil {
-			t.Fatalf("start %s http relay: %v", label, err)
-		}
-		t.Cleanup(func() {
-			cancel2()
-			_ = cmd2.Wait()
-		})
-		httpRelayAddr := fmt.Sprintf("127.0.0.1:%d", httpRelayPort)
-		deadline = time.Now().Add(5 * time.Second)
-		for {
-			c, err := net.DialTimeout("tcp", httpRelayAddr, 100*time.Millisecond)
-			if err == nil {
-				_ = c.Close()
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("%s http relay never listened on %s: %s", label, httpRelayAddr, stderr2.String())
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
+		httpRelayAddr, stderr2 := startRelay("http", httpPortStr)
 		hc := &http.Client{
 			Timeout:   5 * time.Second,
 			Transport: &http.Transport{DisableKeepAlives: true},
