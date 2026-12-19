@@ -159,7 +159,7 @@ func TestAllFourCodecsJSONAndSSEEdgeCases(t *testing.T) {
 		t.Fatalf("Google GenAI JSON misparsed: %+v", gotGem)
 	}
 	gemSSE := "data: {\"responseId\":\"gem_2\",\"modelVersion\":\"gemini-2.5-flash\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n" +
-		"data: {\"responseId\":\"gem_2\",\"modelVersion\":\"gemini-2.5-flash\",\"usageMetadata\":{\"promptTokenCount\":200,\"candidatesTokenCount\":80,\"cachedContentTokenCount\":50}}\n\n"
+		"data: {\"responseId\":\"gem_2\",\"modelVersion\":\"gemini-2.5-flash\",\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":200,\"candidatesTokenCount\":80,\"cachedContentTokenCount\":50}}\n\n"
 	gotGemSSE := gem.ParseResponse("text/event-stream", []byte(gemSSE))
 	if !gotGemSSE.Usage.Complete || gotGemSSE.Usage.InputTokens != 150 || gotGemSSE.Usage.CacheReadTokens != 50 || gotGemSSE.Usage.OutputTokens != 80 {
 		t.Fatalf("Google GenAI SSE misparsed: %+v", gotGemSSE)

@@ -177,6 +177,9 @@ func ParseDecimalUSDToNano(raw string) (int64, error) {
 	if hasDot && strings.Contains(fracStr, ".") {
 		return 0, fmt.Errorf("invalid USD amount %q", raw)
 	}
+	if wholeStr == "" && fracStr == "" {
+		return 0, fmt.Errorf("invalid USD amount %q: no digits", raw)
+	}
 	if wholeStr == "" {
 		wholeStr = "0"
 	}

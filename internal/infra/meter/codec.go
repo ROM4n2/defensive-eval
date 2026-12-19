@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"crypto/subtle"
 	"encoding/json"
+	"math"
 	"net/http"
+	"regexp"
 	"strings"
 )
 
@@ -69,30 +71,56 @@ func isSSE(contentType string, body []byte) bool {
 	return bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("event:"))
 }
 
-func scanSSE(body []byte, handle func(event, data string)) bool {
+// maxSSELine caps a single SSE line; it matches the proxy's response buffer so any
+// bufferable stream is parseable.
+const maxSSELine = maxRespBuf
+
+// scanSSE walks an SSE body, assembling multi-line `data:` blocks per event (joined by "\n",
+// dispatched on a blank line or EOF). It reports whether scanning succeeded and whether the
+// terminal `data: [DONE]` sentinel was observed. `[DONE]` is never passed to handle.
+func scanSSE(body []byte, handle func(event, data string)) (ok, sawDone bool) {
 	scanner := bufio.NewScanner(bytes.NewReader(body))
-	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELine)
 	curEvent := ""
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			curEvent = ""
-			continue
+	var dataLines []string
+	flush := func() {
+		if len(dataLines) > 0 {
+			data := strings.TrimSpace(strings.Join(dataLines, "\n"))
+			switch {
+			case data == "[DONE]":
+				sawDone = true
+			case data != "":
+				handle(curEvent, data)
+			}
 		}
-		if strings.HasPrefix(line, "event:") {
-			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			continue
-		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
-			continue
-		}
-		handle(curEvent, data)
+		dataLines = dataLines[:0]
+		curEvent = ""
 	}
-	return scanner.Err() == nil
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		switch {
+		case strings.TrimSpace(line) == "":
+			flush()
+		case strings.HasPrefix(line, "event:"):
+			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		case strings.HasPrefix(line, "data:"):
+			dataLines = append(dataLines, strings.TrimPrefix(line, "data:"))
+		}
+	}
+	flush()
+	return scanner.Err() == nil, sawDone
+}
+
+// usageSane rejects negative counters and int64 overflow across the summed total.
+func usageSane(u Usage) bool {
+	var total int64
+	for _, v := range []int64{u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens} {
+		if v < 0 || total > math.MaxInt64-v {
+			return false
+		}
+		total += v
+	}
+	return true
 }
 
 // --- 1. OpenAI Chat Completions (/v1/chat/completions) ---
@@ -158,16 +186,19 @@ func normalizeOpenAIChatUsage(u *openAIChatUsage) Usage {
 		return Usage{}
 	}
 	var cached int64
-	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0 {
+	if u.PromptTokensDetails != nil {
 		cached = u.PromptTokensDetails.CachedTokens
 	}
-	uncached := max(int64(0), u.PromptTokens-cached)
-	return Usage{
-		InputTokens:     uncached,
+	if u.PromptTokens < 0 || u.CompletionTokens < 0 || cached < 0 {
+		return Usage{}
+	}
+	out := Usage{
+		InputTokens:     max(int64(0), u.PromptTokens-cached),
 		OutputTokens:    u.CompletionTokens,
 		CacheReadTokens: cached,
-		Complete:        true,
 	}
+	out.Complete = usageSane(out)
+	return out
 }
 
 func parseOpenAIChatJSON(body []byte) ParsedResponse {
@@ -189,7 +220,7 @@ func parseOpenAIChatJSON(body []byte) ParsedResponse {
 func parseOpenAIChatSSE(body []byte) ParsedResponse {
 	var out ParsedResponse
 	var sawError bool
-	ok := scanSSE(body, func(event, data string) {
+	ok, sawDone := scanSSE(body, func(event, data string) {
 		if event == "error" {
 			sawError = true
 			return
@@ -201,6 +232,7 @@ func parseOpenAIChatSSE(body []byte) ParsedResponse {
 			Usage *openAIChatUsage `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			sawError = true
 			return
 		}
 		if len(bytes.TrimSpace(chunk.Error)) > 0 && string(bytes.TrimSpace(chunk.Error)) != "null" {
@@ -215,9 +247,12 @@ func parseOpenAIChatSSE(body []byte) ParsedResponse {
 		}
 		if chunk.Usage != nil {
 			out.Usage = normalizeOpenAIChatUsage(chunk.Usage)
+			if !out.Usage.Complete {
+				sawError = true
+			}
 		}
 	})
-	if !ok || sawError {
+	if !ok || sawError || !sawDone {
 		out.Usage.Complete = false
 	}
 	return out
@@ -273,16 +308,19 @@ func normalizeOpenAIResponsesUsage(u *openAIResponsesUsage) Usage {
 		return Usage{}
 	}
 	var cached int64
-	if u.InputTokensDetails != nil && u.InputTokensDetails.CachedTokens > 0 {
+	if u.InputTokensDetails != nil {
 		cached = u.InputTokensDetails.CachedTokens
 	}
-	uncached := max(int64(0), u.InputTokens-cached)
-	return Usage{
-		InputTokens:     uncached,
+	if u.InputTokens < 0 || u.OutputTokens < 0 || cached < 0 {
+		return Usage{}
+	}
+	out := Usage{
+		InputTokens:     max(int64(0), u.InputTokens-cached),
 		OutputTokens:    u.OutputTokens,
 		CacheReadTokens: cached,
-		Complete:        true,
 	}
+	out.Complete = usageSane(out)
+	return out
 }
 
 func parseOpenAIResponsesJSON(body []byte) ParsedResponse {
@@ -304,7 +342,7 @@ func parseOpenAIResponsesJSON(body []byte) ParsedResponse {
 func parseOpenAIResponsesSSE(body []byte) ParsedResponse {
 	var out ParsedResponse
 	var sawCompleted, sawError bool
-	ok := scanSSE(body, func(event, data string) {
+	ok, _ := scanSSE(body, func(event, data string) {
 		if event == "error" || event == "response.failed" || event == "response.incomplete" {
 			sawError = true
 			return
@@ -318,6 +356,7 @@ func parseOpenAIResponsesSSE(body []byte) ParsedResponse {
 			} `json:"response"`
 		}
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			sawError = true
 			return
 		}
 		switch ev.Type {
@@ -334,7 +373,10 @@ func parseOpenAIResponsesSSE(body []byte) ParsedResponse {
 			}
 			if ev.Type == "response.completed" && ev.Response.Usage != nil {
 				out.Usage = normalizeOpenAIResponsesUsage(ev.Response.Usage)
-				sawCompleted = true
+				sawCompleted = out.Usage.Complete
+				if !sawCompleted {
+					sawError = true
+				}
 			}
 		}
 	})
@@ -429,7 +471,7 @@ func parseAnthropicJSON(body []byte) ParsedResponse {
 	}
 	var u Usage
 	hasIn, hasOut := mergeAnthropicUsageFields(&u, resp.Usage)
-	u.Complete = hasIn && hasOut
+	u.Complete = hasIn && hasOut && usageSane(u)
 	return ParsedResponse{
 		UpstreamID: strings.TrimSpace(resp.ID),
 		Model:      strings.TrimSpace(resp.Model),
@@ -439,8 +481,8 @@ func parseAnthropicJSON(body []byte) ParsedResponse {
 
 func parseAnthropicSSE(body []byte) ParsedResponse {
 	var out ParsedResponse
-	var sawStartInput, sawDeltaOutput, sawError bool
-	ok := scanSSE(body, func(event, data string) {
+	var sawStartInput, sawDeltaOutput, sawStop, sawError bool
+	ok, _ := scanSSE(body, func(event, data string) {
 		if event == "error" {
 			sawError = true
 			return
@@ -455,11 +497,15 @@ func parseAnthropicSSE(body []byte) ParsedResponse {
 			Usage *anthropicUsagePayload `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			sawError = true
 			return
 		}
 		if ev.Type == "error" {
 			sawError = true
 			return
+		}
+		if ev.Type == "message_stop" {
+			sawStop = true
 		}
 		if ev.Message != nil {
 			if ev.Message.ID != "" {
@@ -480,7 +526,7 @@ func parseAnthropicSSE(body []byte) ParsedResponse {
 			}
 		}
 	})
-	out.Usage.Complete = ok && !sawError && sawStartInput && sawDeltaOutput
+	out.Usage.Complete = ok && !sawError && sawStartInput && sawDeltaOutput && sawStop && usageSane(out.Usage)
 	return out
 }
 
@@ -491,11 +537,26 @@ type GoogleGenAICodec struct{}
 
 func (GoogleGenAICodec) Name() string { return "google-genai" }
 
+var googleModelSegmentRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
 func (GoogleGenAICodec) MatchesPath(path string) bool {
-	if !strings.HasPrefix(path, "/v1beta/models/") && !strings.HasPrefix(path, "/v1/models/") {
+	var rest string
+	switch {
+	case strings.HasPrefix(path, "/v1beta/models/"):
+		rest = strings.TrimPrefix(path, "/v1beta/models/")
+	case strings.HasPrefix(path, "/v1/models/"):
+		rest = strings.TrimPrefix(path, "/v1/models/")
+	default:
 		return false
 	}
-	return strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent")
+	model, ok := strings.CutSuffix(rest, ":generateContent")
+	if !ok {
+		model, ok = strings.CutSuffix(rest, ":streamGenerateContent")
+	}
+	if !ok || model == "." || model == ".." {
+		return false
+	}
+	return googleModelSegmentRe.MatchString(model)
 }
 
 func (GoogleGenAICodec) Authenticate(r *http.Request, proxyToken string) bool {
@@ -547,15 +608,18 @@ func normalizeGoogleUsage(u *googleUsageMetadata) Usage {
 	if u == nil {
 		return Usage{}
 	}
-	cached := max(int64(0), u.CachedContentTokenCount)
-	uncached := max(int64(0), u.PromptTokenCount-cached)
-	outTokens := max(int64(0), u.CandidatesTokenCount) + max(int64(0), u.ThoughtsTokenCount)
-	return Usage{
-		InputTokens:     uncached,
-		OutputTokens:    outTokens,
-		CacheReadTokens: cached,
-		Complete:        true,
+	if u.PromptTokenCount < 0 || u.CandidatesTokenCount < 0 || u.ThoughtsTokenCount < 0 || u.CachedContentTokenCount < 0 ||
+		u.CandidatesTokenCount > math.MaxInt64-u.ThoughtsTokenCount {
+		return Usage{}
 	}
+	cached := u.CachedContentTokenCount
+	out := Usage{
+		InputTokens:     max(int64(0), u.PromptTokenCount-cached),
+		OutputTokens:    u.CandidatesTokenCount + u.ThoughtsTokenCount,
+		CacheReadTokens: cached,
+	}
+	out.Complete = usageSane(out)
+	return out
 }
 
 type googleResponseChunk struct {
@@ -563,6 +627,9 @@ type googleResponseChunk struct {
 	ModelVersion  string               `json:"modelVersion"`
 	Error         json.RawMessage      `json:"error"`
 	UsageMetadata *googleUsageMetadata `json:"usageMetadata"`
+	Candidates    []struct {
+		FinishReason string `json:"finishReason"`
+	} `json:"candidates"`
 }
 
 func parseGoogleGenAIJSON(body []byte) ParsedResponse {
@@ -606,15 +673,21 @@ func parseGoogleGenAIJSON(body []byte) ParsedResponse {
 
 func parseGoogleGenAISSE(body []byte) ParsedResponse {
 	var out ParsedResponse
-	var sawError bool
-	ok := scanSSE(body, func(event, data string) {
+	var sawError, sawFinish bool
+	ok, _ := scanSSE(body, func(event, data string) {
 		if event == "error" {
 			sawError = true
 			return
 		}
 		var chunk googleResponseChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			sawError = true
 			return
+		}
+		for _, cand := range chunk.Candidates {
+			if cand.FinishReason != "" {
+				sawFinish = true
+			}
 		}
 		if len(bytes.TrimSpace(chunk.Error)) > 0 && string(bytes.TrimSpace(chunk.Error)) != "null" {
 			sawError = true
@@ -628,9 +701,12 @@ func parseGoogleGenAISSE(body []byte) ParsedResponse {
 		}
 		if chunk.UsageMetadata != nil {
 			out.Usage = normalizeGoogleUsage(chunk.UsageMetadata)
+			if !out.Usage.Complete {
+				sawError = true
+			}
 		}
 	})
-	if !ok || sawError {
+	if !ok || sawError || !sawFinish {
 		out.Usage.Complete = false
 	}
 	return out

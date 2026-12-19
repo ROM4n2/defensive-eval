@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -62,7 +64,11 @@ type Proxy struct {
 	charges        []ChargeRecord
 	spentNano      int64
 	budgetExceeded bool
+	chargeErrs     []error
 }
+
+// maxRespBuf caps buffered response bytes used for usage parsing (also the SSE line cap).
+const maxRespBuf = 32 << 20
 
 // StartProxy launches a bound per-attempt metering Proxy.
 func StartProxy(cfg ProxyConfig) (*Proxy, error) {
@@ -116,12 +122,32 @@ func (p *Proxy) Close(ctx context.Context) error {
 	if p == nil || p.server == nil {
 		return nil
 	}
-	if ctx == nil || ctx.Err() != nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+	ctx, cancel := detachedTeardownCtx(ctx)
+	defer cancel()
+	if err := p.server.Shutdown(ctx); err != nil {
+		// Graceful drain failed or timed out: hard-close so listener and conns never leak.
+		return p.server.Close()
 	}
-	return p.server.Shutdown(ctx)
+	return nil
+}
+
+// teardownTimeout bounds every teardown call (Proxy.Close and key revocation).
+var teardownTimeout = 10 * time.Second
+
+// detachedTeardownCtx returns a bounded context that keeps base values but ignores base
+// cancellation, so cleanup still completes when the caller is cancelled mid-teardown.
+func detachedTeardownCtx(base context.Context) (context.Context, context.CancelFunc) {
+	if base == nil {
+		base = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(base), teardownTimeout)
+}
+
+// ChargeErrors returns a snapshot of errors returned by OnCharge callbacks.
+func (p *Proxy) ChargeErrors() []error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]error(nil), p.chargeErrs...)
 }
 
 // Port returns the bound TCP port.
@@ -242,7 +268,10 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request, codec Codec) {
 		if !ok {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = fmt.Fprintf(w, `{"error":{"message":"missing price for model %q","type":"price_missing"}}`, reqModel)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{
+				"message": `missing price for model "` + reqModel + `"`,
+				"type":    "price_missing",
+			}})
 			return
 		}
 		prePrice = price
@@ -298,7 +327,6 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request, codec Codec) {
 	}
 	w.WriteHeader(upResp.StatusCode)
 
-	const maxRespBuf = 32 << 20
 	var respBuf bytes.Buffer
 	respOverflow := false
 	streamCleanEOF := false
@@ -363,7 +391,12 @@ func (p *Proxy) resolvePrice(ctx context.Context, servedModel string, prePrice M
 }
 
 func (p *Proxy) buildUpstreamURL(reqURL *url.URL) string {
-	target := p.upstream + reqURL.Path
+	path := reqURL.Path
+	switch path {
+	case "/chat/completions", "/responses", "/messages":
+		path = "/v1" + path
+	}
+	target := p.upstream + path
 	q := reqURL.Query()
 	q.Del("key") // never forward container proxy token in URL query string
 	if encoded := q.Encode(); encoded != "" {
@@ -386,7 +419,12 @@ func (p *Proxy) recordCharge(rec ChargeRecord) {
 	if p.cfg.OnCharge != nil {
 		cbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = p.cfg.OnCharge(cbCtx, rec)
+		if err := p.cfg.OnCharge(cbCtx, rec); err != nil {
+			log.Printf("meter: OnCharge failed for %s: %v", rec.LocalRequestID, err)
+			p.mu.Lock()
+			p.chargeErrs = append(p.chargeErrs, err)
+			p.mu.Unlock()
+		}
 	}
 }
 

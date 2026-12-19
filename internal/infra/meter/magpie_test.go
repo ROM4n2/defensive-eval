@@ -2,15 +2,17 @@ package meter
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 type stubCmdRunner struct {
-	calls    [][]string
-	ctxErrs  []error
-	out      string
-	err      error
+	calls   [][]string
+	ctxErrs []error
+	out     string
+	err     error
 }
 
 func (s *stubCmdRunner) Run(ctx context.Context, _ string, _ []string, name string, args ...string) (CmdResult, error) {
@@ -70,5 +72,60 @@ func TestMagpieProviderIssueRevokeDetachedAndPriceParsing(t *testing.T) {
 	mpBad := NewMagpieProvider(MagpieOptions{Bin: "magpie", Runner: badRunner})
 	if _, ok := mpBad.LookupPrice(t.Context(), "unknown"); ok {
 		t.Fatal("expected ok=false for unrecognized magpie price output")
+	}
+}
+
+// ---- 1. Magpie price parsing fails closed on unknown / empty JSON ----
+
+func TestParseMagpiePriceOutputRejectsUnknownOrEmptyJSON(t *testing.T) {
+	bad := []string{
+		`{}`,
+		`{"error":"not found"}`,
+		`{"input":3,"output":15}`,
+		`{"input_per_1m_nano_usd":3000000000}`, // output missing
+		`{"input_per_1m_nano_usd":3000000000,"output_per_1m_nano_usd":1,"surprise":1}`,
+	}
+	for _, raw := range bad {
+		if p, ok := parseMagpiePriceOutput(raw); ok {
+			t.Fatalf("parseMagpiePriceOutput(%s) = %+v, true; want false", raw, p)
+		}
+	}
+	good := `{"input_per_1m_nano_usd":3000000000,"output_per_1m_nano_usd":15000000000,"cache_read_per_1m_nano_usd":300000000}`
+	p, ok := parseMagpiePriceOutput(good)
+	if !ok || p.InputPer1MNanoUSD != 3_000_000_000 || p.OutputPer1MNanoUSD != 15_000_000_000 || p.CacheReadPer1MNanoUSD != 300_000_000 {
+		t.Fatalf("valid JSON misparsed: ok=%v p=%+v", ok, p)
+	}
+
+	// End to end: {} from magpie must fall through to ErrPriceMissing, never $0.00.
+	mp := NewMagpieProvider(MagpieOptions{Runner: &stubCmdRunner{out: `{}`}})
+	cat, err := NewPriceCatalog(nil, mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.MustLookup(t.Context(), "definitely-unknown-model-xyz"); !errors.Is(err, ErrPriceMissing) {
+		t.Fatalf("expected ErrPriceMissing, got %v", err)
+	}
+}
+
+type funcRunner func(ctx context.Context, name string, args ...string) (CmdResult, error)
+
+func (f funcRunner) Run(ctx context.Context, _ string, _ []string, name string, args ...string) (CmdResult, error) {
+	return f(ctx, name, args...)
+}
+
+func TestRevokeKeySurvivesParentCancelMidTeardown(t *testing.T) {
+	runner := funcRunner(func(ctx context.Context, _ string, _ ...string) (CmdResult, error) {
+		select {
+		case <-ctx.Done():
+			return CmdResult{}, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+			return CmdResult{}, nil
+		}
+	})
+	mp := NewMagpieProvider(MagpieOptions{Runner: runner})
+	parent, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel) // live at entry, cancelled mid-flight
+	if err := mp.RevokeKey(parent, "gk_1"); err != nil {
+		t.Fatalf("RevokeKey aborted by parent cancel: %v", err)
 	}
 }

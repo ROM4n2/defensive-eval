@@ -128,11 +128,8 @@ func (m *MagpieProvider) RevokeKey(ctx context.Context, keyID string) error {
 	if m == nil || m.runner == nil || strings.TrimSpace(keyID) == "" {
 		return nil
 	}
-	if ctx == nil || ctx.Err() != nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-	}
+	ctx, cancel := detachedTeardownCtx(ctx)
+	defer cancel()
 	_, err := m.runner.Run(ctx, "", nil, m.bin, "gateway-key", "remove", strings.TrimSpace(keyID))
 	return err
 }
@@ -160,10 +157,8 @@ func parseMagpiePriceOutput(raw string) (ModelPrice, bool) {
 		return ModelPrice{}, false
 	}
 	if strings.HasPrefix(trimmed, "{") {
-		var p ModelPrice
-		if err := json.Unmarshal([]byte(trimmed), &p); err == nil && validatePrice(p) == nil {
-			return p, true
-		}
+		// JSON is strict: unknown fields or missing required rates never degrade to $0.00.
+		return parseMagpiePriceJSON(trimmed)
 	}
 	match := magpiePriceLineRe.FindStringSubmatch(trimmed)
 	if len(match) < 3 {
@@ -189,6 +184,32 @@ func parseMagpiePriceOutput(raw string) (ModelPrice, bool) {
 		CacheReadPer1MNanoUSD:  cacheRead,
 		CacheWritePer1MNanoUSD: cacheWrite,
 	}, true
+}
+
+// parseMagpiePriceJSON requires explicit input/output rates and rejects unknown fields.
+func parseMagpiePriceJSON(raw string) (ModelPrice, bool) {
+	var wire struct {
+		In         *int64 `json:"input_per_1m_nano_usd"`
+		Out        *int64 `json:"output_per_1m_nano_usd"`
+		CacheRead  *int64 `json:"cache_read_per_1m_nano_usd"`
+		CacheWrite *int64 `json:"cache_write_per_1m_nano_usd"`
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&wire); err != nil || dec.More() || wire.In == nil || wire.Out == nil {
+		return ModelPrice{}, false
+	}
+	p := ModelPrice{InputPer1MNanoUSD: *wire.In, OutputPer1MNanoUSD: *wire.Out}
+	if wire.CacheRead != nil {
+		p.CacheReadPer1MNanoUSD = *wire.CacheRead
+	}
+	if wire.CacheWrite != nil {
+		p.CacheWritePer1MNanoUSD = *wire.CacheWrite
+	}
+	if validatePrice(p) != nil {
+		return ModelPrice{}, false
+	}
+	return p, true
 }
 
 func firstNonEmpty(vals ...string) string {
