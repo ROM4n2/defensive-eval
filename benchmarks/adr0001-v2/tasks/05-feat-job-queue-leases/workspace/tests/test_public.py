@@ -1,5 +1,5 @@
 from models import JobStatus
-from queue import JobQueue
+from job_queue import JobQueue
 import pytest
 
 

@@ -51,10 +51,15 @@ def test_role_cycle_rejected_without_recursion_error():
         g.attach_parent("a", "c")
     assert g.parents_of("a") == set()
 
-    # Manually corrupted cycle raises ValueError on ancestors().
-    g._parents["a"].add("c")
+    # Verify PolicyEvaluator.attach_parent also rejects cycles without corrupting state.
+    ev = PolicyEvaluator()
+    ev.add_rule("a", PolicyRule("allow", "read", "docs/x", rule_id="allow-x"))
+    ev.attach_parent("b", "a")
+    ev.attach_parent("c", "b")
     with pytest.raises(ValueError):
-        g.ancestors("a")
+        ev.attach_parent("a", "c")
+    assert ev.evaluate("c", "read", "docs/x").allowed is True
+    assert ev.graph.parents_of("a") == set()
 
 
 def test_parent_mutation_invalidates_descendant_cache():

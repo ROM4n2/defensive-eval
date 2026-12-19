@@ -1,7 +1,7 @@
 import pytest
 
 from models import JobStatus, LeaseError
-from queue import JobQueue
+from job_queue import JobQueue
 
 
 def test_fencing_token_blocks_stale_worker_after_expiry_and_reclaim():

@@ -2,6 +2,7 @@ import hmac
 
 import pytest
 
+import crypto
 from crypto import ReplayError, SignatureError, TimestampError, compute_hmac_hex
 from receiver import WebhookReceiver
 from replay import ReplayGuard
@@ -26,6 +27,8 @@ def test_dual_key_rotation_and_compare_digest_used(monkeypatch):
         return real_cmp(a, b)
 
     monkeypatch.setattr(hmac, "compare_digest", spy_cmp)
+    if hasattr(crypto, "compare_digest"):
+        monkeypatch.setattr(crypto, "compare_digest", spy_cmp)
 
     now = [1000.0]
     old_secret = b"sec_old"

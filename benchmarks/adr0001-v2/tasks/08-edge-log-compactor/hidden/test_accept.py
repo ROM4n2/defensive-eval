@@ -1,9 +1,13 @@
+import os
+
 import pytest
 
+import compactor
+import segment
 from compactor import LogStore
 from crc import CorruptionError
 from record import HEADER_SIZE, Record, encode_record
-from segment import segment_path
+from segment import SegmentFile, segment_path
 
 
 def test_torn_tail_recovers_and_truncates_active_segment(tmp_path):
@@ -74,6 +78,28 @@ def test_partial_compaction_retains_tombstone_preventing_resurrection(tmp_path):
     assert reopened.total_bytes() <= before
     assert reopened.get(b"x") is None
     assert reopened.get(b"keep") == b"alive"
+    assert reopened.index.raw_entry(b"x") is None
+    for sid in reopened.segment_ids():
+        seg = SegmentFile(segment_path(tmp_path, sid), sid)
+        assert all(meta.op != "delete" for meta in seg.iter_meta())
+
+
+def test_partial_compaction_of_older_segments_preserves_newer_overwrite(tmp_path):
+    store = LogStore(tmp_path)
+    store.put(b"k", b"v1")
+    store.put(b"keep", b"old")
+    s1 = store.active_segment_id
+
+    s2 = store.rotate()
+    store.put(b"k", b"v2")
+
+    store.rotate()
+    store.put(b"k", b"v3")
+
+    store.compact([s1, s2])
+    reopened = LogStore(tmp_path)
+    assert reopened.get(b"k") == b"v3"
+    assert reopened.get(b"keep") == b"old"
 
 
 def test_compaction_write_failure_preserves_original_segments(tmp_path, monkeypatch):
@@ -84,15 +110,17 @@ def test_compaction_write_failure_preserves_original_segments(tmp_path, monkeypa
     store.put(b"b", b"2")
     before_ids = store.segment_ids()
 
-    import compactor
-
     def boom(*args, **kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr(compactor.os, "fsync", boom)
+    monkeypatch.setattr(os, "fsync", boom)
+    for mod in (compactor, segment):
+        if hasattr(mod, "fsync"):
+            monkeypatch.setattr(mod, "fsync", boom)
     with pytest.raises(OSError, match="disk full"):
         store.compact([s1, s2])
 
+    assert not list(tmp_path.glob("*.tmp"))
     assert store.segment_ids() == before_ids
     reopened = LogStore(tmp_path)
     assert reopened.get(b"a") == b"1"

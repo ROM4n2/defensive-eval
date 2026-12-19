@@ -30,8 +30,7 @@ Required invariants:
 - **Acyclic role graph**: `RoleGraph.attach_parent(child, parent)` and
   `PolicyEvaluator.attach_parent(child, parent)` must reject self-inheritance
   and any edge that introduces a cycle with `ValueError` (leaving the graph
-  unchanged). `RoleGraph.ancestors(role)` must also raise `ValueError` if a
-  cycle is present instead of hitting `RecursionError`.
+  unchanged).
 - **Descendant cache invalidation**: `add_rule`, `remove_rule`, `attach_parent`,
   and `detach_parent` on `PolicyEvaluator` must invalidate cached decisions for
   the mutated role AND all roles that transitively inherit from it.
