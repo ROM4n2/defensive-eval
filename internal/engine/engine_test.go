@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -57,7 +58,7 @@ func (f *fakeSandbox) Run(ctx context.Context, spec sandbox.ContainerSpec) (sand
 		if f.auditFn != nil {
 			return f.auditFn(ctx, spec)
 		}
-		return sandbox.ContainerResult{ContainerName: spec.Name, ExitCode: 0, Stdout: `{"ok":true}`}, nil
+		return sandbox.ContainerResult{ContainerName: spec.Name, ExitCode: 0}, nil
 	}
 	if strings.HasPrefix(spec.Name, "verify-") {
 		f.mu.Lock()
@@ -154,11 +155,9 @@ func TestAdversarialIsolationAndZeroGoExtensibility(t *testing.T) {
 			if spec.Network != sandbox.NetworkProxyOnly {
 				t.Errorf("expected agent NetworkProxyOnly, got %q", spec.Network)
 			}
-			// Call host metering proxy directly to prove charge recording works end-to-end.
-			baseURL := spec.Env["CUSTOM_BASE_URL"]
+			// Route via the Option A relay target port for in-process fake sandbox test.
 			apiKey := spec.Env["CUSTOM_API_KEY"]
-			// Replace container host with 127.0.0.1 for in-process fake sandbox test.
-			baseURL = strings.Replace(baseURL, "host.docker.internal", "127.0.0.1", 1)
+			baseURL := fmt.Sprintf("http://127.0.0.1:%d/v1", spec.ProxyTargetPort)
 			req, _ := http.NewRequest(http.MethodPost, baseURL+"/chat/completions", strings.NewReader(`{"model":"gpt-4o"}`))
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 			resp, err := http.DefaultClient.Do(req)
@@ -271,7 +270,7 @@ func TestEnvAuditFailureMarksInfraError(t *testing.T) {
 			return sandbox.ContainerResult{
 				ContainerName: spec.Name,
 				ExitCode:      1,
-				Stdout:        `{"ok":false,"forbidden":["/root/.dfs"]}`,
+				Stdout:        "FORBIDDEN_PATH:/root/.dfs\n",
 			}, nil
 		},
 	}
@@ -357,7 +356,7 @@ func TestBudgetCutoffAndResumeIdempotency(t *testing.T) {
 
 	sb := &fakeSandbox{
 		agentFn: func(_ context.Context, spec sandbox.ContainerSpec) (sandbox.ContainerResult, error) {
-			baseURL := strings.Replace(spec.Env["BASE_URL"], "host.docker.internal", "127.0.0.1", 1)
+			baseURL := fmt.Sprintf("http://127.0.0.1:%d/v1", spec.ProxyTargetPort)
 			req, _ := http.NewRequest(http.MethodPost, baseURL+"/chat/completions", strings.NewReader(`{"model":"m-budget"}`))
 			req.Header.Set("Authorization", "Bearer "+spec.Env["API_KEY"])
 			resp, err := http.DefaultClient.Do(req)
@@ -387,10 +386,10 @@ func TestBudgetCutoffAndResumeIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run 1: %v", err)
 	}
-	if !rep1.BudgetStopped || rep1.PassedTrials != 1 || rep1.TotalCostNanoUSD != 1_000_000 {
+	if !rep1.BudgetStopped || rep1.Run.Status != "budget_stopped" || rep1.PassedTrials != 0 || rep1.TotalCostNanoUSD != 1_000_000 {
 		t.Fatalf("unexpected budget-stopped report: %+v", rep1)
 	}
-	// Resume with higher budget must skip already-terminal trial 1 and produce identical absolute totals for trial 1.
+	// Resume with higher budget must re-execute both budget_exceeded trials while preserving cumulative spend.
 	callsBefore := sb.agentCalls
 	spec.Resume = true
 	spec.MaxTotalNanoUSD = 10_000_000
@@ -401,8 +400,10 @@ func TestBudgetCutoffAndResumeIdempotency(t *testing.T) {
 	if rep2.TotalTrials != 2 {
 		t.Fatalf("expected 2 total trials after resume, got %+v", rep2)
 	}
-	// Trial 1 already terminal (`passed`) + Trial 2 already terminal (`budget_exceeded`) -> 0 extra agent calls on resume!
-	if sb.agentCalls != callsBefore {
-		t.Fatalf("resume re-ran terminal trials: delta=%d", sb.agentCalls-callsBefore)
+	if sb.agentCalls != callsBefore+2 {
+		t.Fatalf("expected resume to re-run both budget_exceeded trials (delta=2), got delta=%d", sb.agentCalls-callsBefore)
+	}
+	if rep2.PassedTrials != 2 || rep2.Run.Status != "done" || rep2.TotalCostNanoUSD != 3_000_000 {
+		t.Fatalf("expected completed run with exact cumulative spend (3M) after resume, got %+v", rep2)
 	}
 }

@@ -52,7 +52,7 @@ func IsPermanent(err error) bool {
 
 func isTerminalStatus(s string) bool {
 	switch s {
-	case StatusPassed, StatusFailed, StatusError, StatusInfraError, StatusTimeout, StatusBudgetExceeded, StatusCancelled:
+	case StatusPassed, StatusFailed, StatusError, StatusInfraError, StatusTimeout:
 		return true
 	default:
 		return false

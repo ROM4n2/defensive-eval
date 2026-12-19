@@ -8,14 +8,14 @@ import (
 
 // VariantSummary aggregates metrics for one variant within a run.
 type VariantSummary struct {
-	Variant        string `json:"variant"`
-	Total          int    `json:"total"`
-	Passed         int    `json:"passed"`
-	Failed         int    `json:"failed"`
-	Errors         int    `json:"errors"`
-	PassRatePct    int    `json:"pass_rate_pct"`
-	TotalCostNano  int64  `json:"total_cost_nano_usd"`
-	TotalDurationMS int64 `json:"total_duration_ms"`
+	Variant         string `json:"variant"`
+	Total           int    `json:"total"`
+	Passed          int    `json:"passed"`
+	Failed          int    `json:"failed"`
+	Errors          int    `json:"errors"`
+	PassRatePct     int    `json:"pass_rate_pct"`
+	TotalCostNano   int64  `json:"total_cost_nano_usd"`
+	TotalDurationMS int64  `json:"total_duration_ms"`
 }
 
 // SummarizeVariants computes per-variant matrix metrics from deduplicated trial rows.
@@ -59,27 +59,27 @@ func SummarizeVariants(snap store.RunSnapshot) []VariantSummary {
 
 // PairedCell compares run A and run B on the same (task, variant, repeat).
 type PairedCell struct {
-	TaskID      string `json:"task_id"`
-	Variant     string `json:"variant"`
-	Repeat      int    `json:"repeat"`
-	StatusA     string `json:"status_a"`
-	StatusB     string `json:"status_b"`
-	Outcome     string `json:"outcome"` // "win_b" | "win_a" | "tie_pass" | "tie_fail"
-	CostDeltaNano int64 `json:"cost_delta_nano_usd"`
+	TaskID        string `json:"task_id"`
+	Variant       string `json:"variant"`
+	Repeat        int    `json:"repeat"`
+	StatusA       string `json:"status_a"`
+	StatusB       string `json:"status_b"`
+	Outcome       string `json:"outcome"` // "win_b" | "win_a" | "tie_pass" | "tie_fail"
+	CostDeltaNano int64  `json:"cost_delta_nano_usd"`
 }
 
 // CompareReport captures paired win/loss/tie statistics between two runs.
 type CompareReport struct {
-	RunA            string         `json:"run_a"`
-	RunB            string         `json:"run_b"`
-	WinsA           int            `json:"wins_a"`
-	WinsB           int            `json:"wins_b"`
-	Ties            int            `json:"ties"`
-	TotalCostANano  int64          `json:"total_cost_a_nano_usd"`
-	TotalCostBNano  int64          `json:"total_cost_b_nano_usd"`
-	FailureCountsA  map[string]int `json:"failure_counts_a"`
-	FailureCountsB  map[string]int `json:"failure_counts_b"`
-	Pairs           []PairedCell   `json:"pairs"`
+	RunA           string         `json:"run_a"`
+	RunB           string         `json:"run_b"`
+	WinsA          int            `json:"wins_a"`
+	WinsB          int            `json:"wins_b"`
+	Ties           int            `json:"ties"`
+	TotalCostANano int64          `json:"total_cost_a_nano_usd"`
+	TotalCostBNano int64          `json:"total_cost_b_nano_usd"`
+	FailureCountsA map[string]int `json:"failure_counts_a"`
+	FailureCountsB map[string]int `json:"failure_counts_b"`
+	Pairs          []PairedCell   `json:"pairs"`
 }
 
 // Compare computes paired comparison metrics across two RunSnapshots.
@@ -149,6 +149,27 @@ func Compare(a, b store.RunSnapshot) CompareReport {
 			CostDeltaNano: costB - costA,
 		})
 	}
+	slices.SortFunc(rep.Pairs, func(x, y PairedCell) int {
+		if x.TaskID != y.TaskID {
+			if x.TaskID < y.TaskID {
+				return -1
+			}
+			return 1
+		}
+		if x.Variant != y.Variant {
+			if x.Variant < y.Variant {
+				return -1
+			}
+			return 1
+		}
+		if x.Repeat < y.Repeat {
+			return -1
+		}
+		if x.Repeat > y.Repeat {
+			return 1
+		}
+		return 0
+	})
 	return rep
 }
 

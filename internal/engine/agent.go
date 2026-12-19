@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -103,6 +103,23 @@ func ValidateAgentSpec(s AgentSpec) error {
 			return Permanent(fmt.Errorf("%w: unsafe config_file container_path %q", ErrAgentInvalid, cf.ContainerPath))
 		}
 	}
+	if err := validateEnvAuditRule(s.Audit); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateEnvAuditRule(r EnvAuditRule) error {
+	for _, k := range r.ForbiddenEnv {
+		if !safeEnvKeyRe.MatchString(k) {
+			return Permanent(fmt.Errorf("%w: unsafe forbidden_env key %q", ErrAgentInvalid, k))
+		}
+	}
+	for _, k := range r.RequiredEnv {
+		if !safeEnvKeyRe.MatchString(k) {
+			return Permanent(fmt.Errorf("%w: unsafe required_env key %q", ErrAgentInvalid, k))
+		}
+	}
 	return nil
 }
 
@@ -111,6 +128,7 @@ type Overlay struct {
 	Name   string
 	Dir    string
 	Files  map[string][]byte
+	Exec   map[string]bool
 	Digest string
 }
 
@@ -123,7 +141,7 @@ func LoadOverlay(name, dir string) (Overlay, error) {
 	if err != nil {
 		return Overlay{}, Permanent(err)
 	}
-	files, err := freezeTree(absDir)
+	files, execs, err := freezeTreeWithModes(absDir)
 	if err != nil {
 		return Overlay{}, Permanent(fmt.Errorf("%w: freeze overlay %q: %v", ErrAgentInvalid, name, err))
 	}
@@ -137,7 +155,11 @@ func LoadOverlay(name, dir string) (Overlay, error) {
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
-		_, _ = fmt.Fprintf(h, "[%s:%d]\n", k, len(files[k]))
+		if execs[k] {
+			_, _ = fmt.Fprintf(h, "[exec:%s:%d]\n", k, len(files[k]))
+		} else {
+			_, _ = fmt.Fprintf(h, "[%s:%d]\n", k, len(files[k]))
+		}
 		h.Write(files[k])
 		h.Write([]byte("\n"))
 	}
@@ -145,13 +167,18 @@ func LoadOverlay(name, dir string) (Overlay, error) {
 		Name:   name,
 		Dir:    absDir,
 		Files:  files,
+		Exec:   execs,
 		Digest: hex.EncodeToString(h.Sum(nil)),
 	}, nil
 }
 
-// Materialize writes frozen overlay files into dst.
+// Materialize writes frozen overlay files into dst preserving executable modes.
 func (o Overlay) Materialize(dst string) error {
-	return writeFrozenMap(dst, o.Files, 0o600)
+	execs := o.Exec
+	if execs == nil {
+		execs = map[string]bool{}
+	}
+	return writeFrozenMapModes(dst, o.Files, execs, 0o644)
 }
 
 // TemplateVars supplies runtime values for AgentSpec command/env/config_file substitution.
@@ -202,6 +229,9 @@ func runEnvAudit(ctx context.Context, sb sandbox.Runner, name, image string, mou
 	if !rule.HasChecks() {
 		return EnvAuditResult{Passed: true, Checked: false}, nil
 	}
+	if err := validateEnvAuditRule(rule); err != nil {
+		return EnvAuditResult{Passed: false, Checked: false, RawOutput: err.Error()}, err
+	}
 	script := buildEnvAuditScript(rule)
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -216,28 +246,49 @@ func runEnvAudit(ctx context.Context, sb sandbox.Runner, name, image string, mou
 		Network: sandbox.NetworkNone,
 		Timeout: timeout,
 	})
-	raw := strings.TrimSpace(res.Stdout)
-	if err != nil && res.ExitCode == 0 {
+	raw := combineOutput(res.Stdout, res.Stderr)
+	if errors.Is(err, sandbox.ErrTimeout) || res.TimedOut {
+		if err == nil {
+			err = sandbox.ErrTimeout
+		}
 		return EnvAuditResult{Passed: false, Checked: true, RawOutput: raw}, err
 	}
-	var parsed struct {
-		OK        bool     `json:"ok"`
-		Missing   []string `json:"missing"`
-		Forbidden []string `json:"forbidden"`
+	if ctx.Err() != nil {
+		return EnvAuditResult{Passed: false, Checked: true, RawOutput: raw}, ctx.Err()
 	}
-	if jErr := json.Unmarshal([]byte(raw), &parsed); jErr == nil {
-		return EnvAuditResult{
-			Passed:    parsed.OK && res.ExitCode == 0,
-			Checked:   true,
-			Missing:   parsed.Missing,
-			Forbidden: parsed.Forbidden,
-			RawOutput: raw,
-		}, nil
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return EnvAuditResult{Passed: false, Checked: true, RawOutput: raw}, err
+	}
+	if res.ExitCode < 0 || res.ExitCode == 125 ||
+		errors.Is(err, sandbox.ErrInvalidSpec) || errors.Is(err, sandbox.ErrImageDrift) || errors.Is(err, sandbox.ErrCleanupFailed) {
+		if err == nil {
+			err = fmt.Errorf("env audit container exited %d", res.ExitCode)
+		}
+		return EnvAuditResult{Passed: false, Checked: true, RawOutput: raw}, Permanent(err)
+	}
+	if err != nil && res.ExitCode == 0 {
+		return EnvAuditResult{Passed: false, Checked: true, RawOutput: raw}, Permanent(err)
+	}
+	var missing, forbidden []string
+	for _, line := range strings.Split(strings.ReplaceAll(res.Stdout, "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "FORBIDDEN_PATH:"):
+			forbidden = append(forbidden, "PATH:"+strings.TrimPrefix(line, "FORBIDDEN_PATH:"))
+		case strings.HasPrefix(line, "FORBIDDEN_ENV:"):
+			forbidden = append(forbidden, "ENV:"+strings.TrimPrefix(line, "FORBIDDEN_ENV:"))
+		case strings.HasPrefix(line, "MISSING_PATH:"):
+			missing = append(missing, "PATH:"+strings.TrimPrefix(line, "MISSING_PATH:"))
+		case strings.HasPrefix(line, "MISSING_ENV:"):
+			missing = append(missing, "ENV:"+strings.TrimPrefix(line, "MISSING_ENV:"))
+		}
 	}
 	return EnvAuditResult{
-		Passed:    res.ExitCode == 0,
+		Passed:    res.ExitCode == 0 && len(forbidden) == 0 && len(missing) == 0,
 		Checked:   true,
-		RawOutput: raw + strings.TrimSpace(res.Stderr),
+		Missing:   missing,
+		Forbidden: forbidden,
+		RawOutput: raw,
 	}, nil
 }
 
@@ -246,20 +297,20 @@ func buildEnvAuditScript(rule EnvAuditRule) string {
 	b.WriteString("fail=0\n")
 	for _, p := range rule.ForbiddenPaths {
 		q := shellQuote(p)
-		fmt.Fprintf(&b, "if [ -e %s ]; then echo \"FORBIDDEN_PATH:%s\"; fail=1; fi\n", q, p)
+		fmt.Fprintf(&b, "if [ -e %s ]; then printf 'FORBIDDEN_PATH:%%s\\n' %s; fail=1; fi\n", q, q)
 	}
 	for _, p := range rule.RequiredPaths {
 		q := shellQuote(p)
-		fmt.Fprintf(&b, "if [ ! -e %s ]; then echo \"MISSING_PATH:%s\"; fail=1; fi\n", q, p)
+		fmt.Fprintf(&b, "if [ ! -e %s ]; then printf 'MISSING_PATH:%%s\\n' %s; fail=1; fi\n", q, q)
 	}
 	for _, e := range rule.ForbiddenEnv {
 		if safeEnvKeyRe.MatchString(e) {
-			fmt.Fprintf(&b, "if [ -n \"${%s+x}\" ]; then echo \"FORBIDDEN_ENV:%s\"; fail=1; fi\n", e, e)
+			fmt.Fprintf(&b, "if [ -n \"${%s+x}\" ]; then printf 'FORBIDDEN_ENV:%%s\\n' '%s'; fail=1; fi\n", e, e)
 		}
 	}
 	for _, e := range rule.RequiredEnv {
 		if safeEnvKeyRe.MatchString(e) {
-			fmt.Fprintf(&b, "if [ -z \"${%s+x}\" ]; then echo \"MISSING_ENV:%s\"; fail=1; fi\n", e, e)
+			fmt.Fprintf(&b, "if [ -z \"${%s+x}\" ]; then printf 'MISSING_ENV:%%s\\n' '%s'; fail=1; fi\n", e, e)
 		}
 	}
 	b.WriteString("exit $fail\n")

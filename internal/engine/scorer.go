@@ -66,7 +66,10 @@ func (c ContainerScorer) Score(ctx context.Context, req ScoreRequest) (ScoreResu
 	wsDir := filepath.Join(tmpRoot, "workspace")
 	verifyDir := filepath.Join(tmpRoot, "verify")
 	if err := req.Task.MaterializeVerifier(wsDir, verifyDir, req.CandidatePatch); err != nil {
-		return ScoreResult{Status: StatusFailed, Output: err.Error()}, nil
+		if classifyMaterializeErr(err) == StatusFailed {
+			return ScoreResult{Status: StatusFailed, Output: err.Error()}, nil
+		}
+		return ScoreResult{Status: StatusInfraError, Output: err.Error()}, Permanent(err)
 	}
 	timeout := req.Timeout
 	if timeout <= 0 {
@@ -81,15 +84,15 @@ func (c ContainerScorer) Score(ctx context.Context, req ScoreRequest) (ScoreResu
 
 	started := time.Now()
 	cRes, runErr := c.Sandbox.Run(ctx, sandbox.ContainerSpec{
-		Name:      name,
-		Image:     req.Image,
-		WorkDir:   "/workspace",
-		Command:   req.Task.VerifyCmd,
-		Mounts:    []sandbox.Mount{{HostDir: wsDir, ContainerDir: "/workspace", ReadOnly: false}, {HostDir: verifyDir, ContainerDir: "/verify", ReadOnly: true}},
-		Network:   sandbox.NetworkNone,
-		MemoryMB:  req.MemoryMB,
-		CPUs:      req.CPUs,
-		Timeout:   timeout,
+		Name:     name,
+		Image:    req.Image,
+		WorkDir:  "/workspace",
+		Command:  req.Task.VerifyCmd,
+		Mounts:   []sandbox.Mount{{HostDir: wsDir, ContainerDir: "/workspace", ReadOnly: false}, {HostDir: verifyDir, ContainerDir: "/verify", ReadOnly: true}},
+		Network:  sandbox.NetworkNone,
+		MemoryMB: req.MemoryMB,
+		CPUs:     req.CPUs,
+		Timeout:  timeout,
 	})
 	durMS := max(int64(1), time.Since(started).Milliseconds())
 	output := combineOutput(cRes.Stdout, cRes.Stderr)
@@ -103,14 +106,37 @@ func (c ContainerScorer) Score(ctx context.Context, req ScoreRequest) (ScoreResu
 			VerifierContainer: cRes.ContainerName,
 		}, nil
 	}
-	if errors.Is(runErr, sandbox.ErrInvalidSpec) || errors.Is(runErr, sandbox.ErrImageDrift) || errors.Is(runErr, sandbox.ErrCleanupFailed) {
+	if ctx.Err() != nil {
+		return ScoreResult{
+			Status:            StatusCancelled,
+			ExitCode:          cRes.ExitCode,
+			Output:            output,
+			DurationMS:        durMS,
+			VerifierContainer: cRes.ContainerName,
+		}, ctx.Err()
+	}
+	if errors.Is(runErr, context.Canceled) {
+		return ScoreResult{
+			Status:            StatusCancelled,
+			ExitCode:          cRes.ExitCode,
+			Output:            output,
+			DurationMS:        durMS,
+			VerifierContainer: cRes.ContainerName,
+		}, runErr
+	}
+	if errors.Is(runErr, sandbox.ErrInvalidSpec) || errors.Is(runErr, sandbox.ErrImageDrift) || errors.Is(runErr, sandbox.ErrCleanupFailed) ||
+		cRes.ExitCode < 0 || cRes.ExitCode == 125 {
+		infraErr := runErr
+		if infraErr == nil {
+			infraErr = fmt.Errorf("verifier container exit code %d", cRes.ExitCode)
+		}
 		return ScoreResult{
 			Status:            StatusInfraError,
 			ExitCode:          cRes.ExitCode,
-			Output:            output + "\n" + runErr.Error(),
+			Output:            strings.TrimSpace(output + "\n" + infraErr.Error()),
 			DurationMS:        durMS,
 			VerifierContainer: cRes.ContainerName,
-		}, Permanent(runErr)
+		}, Permanent(infraErr)
 	}
 	if cRes.ExitCode == 0 && runErr == nil {
 		return ScoreResult{
@@ -189,6 +215,9 @@ func Rescore(ctx context.Context, st *store.Store, sb sandbox.Runner, tasks map[
 	scorer := ContainerScorer{Sandbox: sb, Label: opts.ScorerName}
 	var out []store.RescoreRecord
 	for _, tr := range snap.Trials {
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
 		if opts.TaskFilter != "" && tr.TaskID != opts.TaskFilter {
 			continue
 		}
@@ -213,13 +242,20 @@ func Rescore(ctx context.Context, st *store.Store, sb sandbox.Runner, tasks map[
 			Timeout:        opts.Timeout,
 			Name:           fmt.Sprintf("verify-rescore-%s-%s-r%d", sanitizeName(tr.TaskID), sanitizeName(tr.Variant), tr.Repeat),
 		})
+		if sErr != nil || sRes.Status == StatusCancelled || sRes.Status == StatusInfraError {
+			if sErr == nil {
+				sErr = fmt.Errorf("rescore %s/%s#%d: %s", tr.TaskID, tr.Variant, tr.Repeat, sRes.Status)
+			}
+			return out, sErr
+		}
 		reason := ""
-		if sErr != nil {
-			reason = sErr.Error()
-		} else if sRes.Status != StatusPassed {
+		if sRes.Status != StatusPassed {
 			reason = firstLine(sRes.Output)
 		}
-		outDigest, _ := st.PutBlob([]byte(sRes.Output))
+		outDigest, putErr := st.PutBlob([]byte(sRes.Output))
+		if putErr != nil {
+			return out, fmt.Errorf("archive verifier output: %w", putErr)
+		}
 		rec := store.RescoreRecord{
 			RunID:                runID,
 			TaskID:               tr.TaskID,
@@ -262,4 +298,11 @@ func firstLine(s string) string {
 		}
 	}
 	return ""
+}
+
+func classifyMaterializeErr(err error) string {
+	if errors.Is(err, sandbox.ErrPatchFailed) {
+		return StatusFailed
+	}
+	return StatusInfraError
 }
