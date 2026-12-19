@@ -14,3 +14,5 @@ var (
 	// ErrInvalidDigest is returned when a blob digest is not 64 lowercase hex characters.
 	ErrInvalidDigest = errors.New("invalid sha256 digest")
 )
+
+var ErrReadOnly = errors.New("store is read-only")

@@ -269,7 +269,7 @@ func (s *Store) Close() error {
 
 func (s *Store) requireWriter() error {
 	if s.owner == nil || s.writeDB == nil {
-		return errors.New("read-only store")
+		return ErrReadOnly
 	}
 	return nil
 }
@@ -376,6 +376,8 @@ INSERT INTO charges (
 	cache_write_tokens, cost_nano_usd, status_code, duration_ms, error, created_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(run_id, task_id, variant, repeat, local_request_id) DO UPDATE SET
+	protocol = excluded.protocol,
+	requested_model = excluded.requested_model,
 	upstream_id = excluded.upstream_id,
 	served_model = excluded.served_model,
 	input_tokens = excluded.input_tokens,
@@ -416,9 +418,15 @@ INSERT INTO rescores (
 // LoadRun returns the complete snapshot (run, trials, charges, rescores) for runID.
 func (s *Store) LoadRun(ctx context.Context, runID string) (RunSnapshot, error) {
 	var snap RunSnapshot
+	// One read transaction = one WAL snapshot across all four queries (no torn reads).
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return snap, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	var createdStr, updatedStr string
 	var maxCap sql.NullInt64
-	err := s.readDB.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 SELECT id, name, config_digest, config_yaml, max_total_nano_usd, status, created_at, updated_at
 FROM runs WHERE id = ?`, runID).Scan(
 		&snap.Run.ID, &snap.Run.Name, &snap.Run.ConfigDigest, &snap.Run.ConfigYAML,
@@ -438,7 +446,7 @@ FROM runs WHERE id = ?`, runID).Scan(
 	snap.Run.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
 
 	// Load trials.
-	tRows, err := s.readDB.QueryContext(ctx, `
+	tRows, err := tx.QueryContext(ctx, `
 SELECT run_id, task_id, variant, repeat, status, failure_reason, duration_ms,
 	cost_nano_usd, cost_unknown, patch_digest, verifier_output_digest,
 	env_audit_json, agent_container, verifier_container, finished_at
@@ -472,7 +480,7 @@ FROM trials WHERE run_id = ? ORDER BY task_id, variant, repeat`, runID)
 	}
 
 	// Load charges.
-	cRows, err := s.readDB.QueryContext(ctx, `
+	cRows, err := tx.QueryContext(ctx, `
 SELECT run_id, task_id, variant, repeat, local_request_id, protocol, upstream_id,
 	requested_model, served_model, input_tokens, output_tokens, cache_read_tokens,
 	cache_write_tokens, cost_nano_usd, status_code, duration_ms, error, created_at
@@ -504,7 +512,7 @@ FROM charges WHERE run_id = ? ORDER BY task_id, variant, repeat, local_request_i
 	}
 
 	// Load rescores.
-	rRows, err := s.readDB.QueryContext(ctx, `
+	rRows, err := tx.QueryContext(ctx, `
 SELECT id, run_id, task_id, variant, repeat, scorer_name, status, failure_reason,
 	verifier_output_digest, duration_ms, created_at
 FROM rescores WHERE run_id = ? ORDER BY id`, runID)
