@@ -6,5 +6,6 @@ finish successfully before dispatch. With fail_fast, stop submitting on
 observed failure and propagate the original exception. In continue-on-error
 mode (fail_fast=False), omit failures and all their descendants, but finish
 independent work. Before any callback runs, reject cycles with ValueError
-containing a real closed path following dependency edges like a -> b -> a.
-Preserve the serial run(tasks) API.
+containing a real closed cycle path formatted with " -> " (e.g.
+a -> b -> c -> a); either task -> dependency or dependency -> task
+orientation is accepted. Preserve the serial run(tasks) API.

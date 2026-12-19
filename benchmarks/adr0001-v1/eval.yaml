@@ -1,13 +1,21 @@
 name: adr0001-v1
 image: dfs-eval-sandbox:pi-claude-pytest
+image_digest: sha256:5ff676f6ef253acdf93934ddcfd53bce26612e95b2250c166320297c093208c5
 model: group/cheap-first
 upstream: auto
-# Experimental accounting weights in USD/M tokens, not provider billing.
-# Confirm the routed model and rates before any paid pilot.
+# Frozen accounting rates in USD/M tokens for group/cheap-first
+# (codearts/deepseek-v4.1-flash-1017), including cache_read; not provider billing.
 prices:
   group/cheap-first:
-    input: "0.50"
-    output: "2.00"
+    input: "0.15"
+    output: "0.60"
+    cache_read: "0.003"
+    cache_write: "0"
+  codearts/deepseek-v4.1-flash-1017:
+    input: "0.15"
+    output: "0.60"
+    cache_read: "0.003"
+    cache_write: "0"
 budget: "$0.10"
 max_total_budget: "$1.50"
 timeout: 4m

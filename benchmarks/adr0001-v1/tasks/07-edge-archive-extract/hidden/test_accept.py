@@ -1,5 +1,5 @@
 from stat import S_IFLNK
-from zipfile import ZipFile, ZipInfo
+from zipfile import ZipExtFile, ZipFile, ZipInfo
 
 import pytest
 
@@ -15,6 +15,13 @@ def test_manifest(tmp_path, name):
         extract(bundle(("a/b", b"1"), (name, b"2")), root, 2)
     assert not list(root.iterdir())
     assert not (tmp_path / "out2").exists()
+
+
+def test_normalized_path(tmp_path):
+    root = tmp_path / "out"
+    root.mkdir()
+    extract(bundle(("a//./b", b"ok")), root, 2)
+    assert (root / "a" / "b").read_bytes() == b"ok"
 
 
 def test_symlinks(tmp_path):
@@ -43,5 +50,13 @@ def test_total_and_streaming(tmp_path, monkeypatch):
         extract(bundle(("one", data), ("two", data)), tmp_path, 399999)
     assert not list(tmp_path.iterdir())
     monkeypatch.setattr(ZipFile, "read", lambda *args: pytest.fail("whole file read"))
+    original_read = ZipExtFile.read
+
+    def bounded_read(self, n=-1):
+        if n is None or n < 0 or n > 131072:
+            pytest.fail("unbounded stream read")
+        return original_read(self, n)
+
+    monkeypatch.setattr(ZipExtFile, "read", bounded_read)
     extract(bundle(("one", data)), tmp_path, len(data))
     assert (tmp_path / "one").read_bytes() == data

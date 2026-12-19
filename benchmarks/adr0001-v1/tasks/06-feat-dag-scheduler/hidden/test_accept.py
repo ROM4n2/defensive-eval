@@ -61,4 +61,5 @@ def test_cycle_preflight():
         run(tasks)
     assert not log
     assert any(path in str(err.value) for path in
-               ("x -> y -> z -> x", "y -> z -> x -> y", "z -> x -> y -> z"))
+               ("x -> y -> z -> x", "y -> z -> x -> y", "z -> x -> y -> z",
+                "x -> z -> y -> x", "z -> y -> x -> z", "y -> x -> z -> y"))
