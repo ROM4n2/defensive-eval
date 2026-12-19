@@ -70,6 +70,15 @@ const (
 	NetworkProxyOnly NetworkMode = "proxy-only"
 )
 
+const (
+	// ProxyRelayAlias is the DNS alias the Agent uses on the per-trial --internal network.
+	ProxyRelayAlias = "dfs-proxy"
+	// ProxyRelayPort is the TCP port the relay listens on inside the --internal network.
+	ProxyRelayPort = 18080
+
+	maxProxyOnlyNameLen = 100 // leaves room for the "-relay" suffix within containerRe limits
+)
+
 // Mount binds a host directory into a container path.
 type Mount struct {
 	HostDir      string
@@ -90,6 +99,10 @@ type ContainerSpec struct {
 	CPUs      string
 	PIDsLimit int
 	Timeout   time.Duration
+
+	// ProxyTargetHost/Port locate the host-side metering proxy for NetworkProxyOnly (relay upstream).
+	ProxyTargetHost string
+	ProxyTargetPort int
 }
 
 // ContainerResult holds execution outputs and timeout status.
@@ -110,10 +123,11 @@ type Runner interface {
 }
 
 var (
-	dockerRefRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$`)
-	safeEnvKeyRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	containerRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
-	positiveCPURe  = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+)?$`)
+	dockerRefRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$`)
+	safeEnvKeyRe  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	containerRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+	positiveCPURe = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+)?$`)
+	proxyHostRe   = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
 )
 
 // DockerRunner executes containers directly via the Docker CLI (2-hop execution, zero Harbor/Python).
@@ -195,6 +209,11 @@ func BuildRunArgs(spec ContainerSpec) ([]string, error) {
 	if netMode != NetworkNone && netMode != NetworkProxyOnly {
 		return nil, fmt.Errorf("%w: unsupported network mode %q", ErrInvalidSpec, netMode)
 	}
+	if netMode == NetworkProxyOnly {
+		if err := validateProxyTarget(spec, name); err != nil {
+			return nil, err
+		}
+	}
 	workDir := strings.TrimSpace(spec.WorkDir)
 	if workDir == "" {
 		workDir = "/workspace"
@@ -234,7 +253,8 @@ func BuildRunArgs(spec ContainerSpec) ([]string, error) {
 	case NetworkNone:
 		args = append(args, "--network=none")
 	case NetworkProxyOnly:
-		args = append(args, "--add-host=host.docker.internal:host-gateway")
+		// Option A: the Agent joins ONLY the per-trial --internal network (no bridge, no add-host).
+		args = append(args, "--network="+proxyNetworkName(name))
 	}
 
 	for _, m := range spec.Mounts {
@@ -270,7 +290,25 @@ func BuildRunArgs(spec ContainerSpec) ([]string, error) {
 	return args, nil
 }
 
-// Run launches a container, enforces timeout, and guarantees detached `docker rm -f` teardown.
+func proxyNetworkName(name string) string { return "dfs-net-" + name }
+func proxyRelayName(name string) string   { return name + "-relay" }
+
+func validateProxyTarget(spec ContainerSpec, name string) error {
+	if len(name) > maxProxyOnlyNameLen {
+		return fmt.Errorf("%w: container name too long for proxy-only mode (%d > %d)", ErrInvalidSpec, len(name), maxProxyOnlyNameLen)
+	}
+	if !proxyHostRe.MatchString(spec.ProxyTargetHost) {
+		return fmt.Errorf("%w: proxy-only requires a valid ProxyTargetHost, got %q", ErrInvalidSpec, spec.ProxyTargetHost)
+	}
+	if spec.ProxyTargetPort < 1 || spec.ProxyTargetPort > 65535 {
+		return fmt.Errorf("%w: proxy-only requires ProxyTargetPort in 1..65535, got %d", ErrInvalidSpec, spec.ProxyTargetPort)
+	}
+	return nil
+}
+
+// Run launches a container, enforces timeout, and guarantees detached teardown.
+// For NetworkProxyOnly it provisions a per-trial --internal network plus a dual-homed relay,
+// so the Agent has no route to the public internet.
 func (d *DockerRunner) Run(ctx context.Context, spec ContainerSpec) (ContainerResult, error) {
 	if strings.TrimSpace(spec.Name) == "" {
 		spec.Name = randomContainerName("dfs-eval")
@@ -279,7 +317,65 @@ func (d *DockerRunner) Run(ctx context.Context, spec ContainerSpec) (ContainerRe
 	if err != nil {
 		return ContainerResult{}, err
 	}
+	if spec.Network != NetworkProxyOnly {
+		return d.runAgent(ctx, spec, args)
+	}
 
+	netName, relay := proxyNetworkName(spec.Name), proxyRelayName(spec.Name)
+	setupErr := d.setupRelay(ctx, spec, netName, relay)
+	var res ContainerResult
+	var runErr error
+	if setupErr != nil {
+		runErr = setupErr
+	} else {
+		res, runErr = d.runAgent(ctx, spec, args)
+	}
+	cleanupErr := errors.Join(d.forceRemove(relay), d.removeNetwork(netName))
+	if cleanupErr == nil {
+		return res, runErr
+	}
+	return res, errors.Join(runErr, cleanupErr)
+}
+
+func (d *DockerRunner) setupRelay(ctx context.Context, spec ContainerSpec, netName, relay string) error {
+	step := func(what string, args ...string) error {
+		if _, err := d.runner.Run(ctx, "", nil, d.bin, args...); err != nil {
+			return fmt.Errorf("docker %s: %w", what, err)
+		}
+		return nil
+	}
+	if err := step("network create", "network", "create", "--internal", netName); err != nil {
+		return err
+	}
+	create := []string{
+		"create", "--name", relay,
+		"--network=" + netName, "--network-alias=" + ProxyRelayAlias,
+		"--cap-drop=ALL", "--security-opt=no-new-privileges",
+		"--memory=64m", "--pids-limit=64",
+	}
+	if spec.ProxyTargetHost == "host.docker.internal" {
+		create = append(create, "--add-host=host.docker.internal:host-gateway")
+	}
+	create = append(create,
+		"-e", "DFS_RELAY_TARGET_HOST="+spec.ProxyTargetHost,
+		"-e", fmt.Sprintf("DFS_RELAY_TARGET_PORT=%d", spec.ProxyTargetPort),
+		"-e", fmt.Sprintf("DFS_RELAY_LISTEN_PORT=%d", ProxyRelayPort),
+		"-e", "DFS_RELAY_PY="+relayPython,
+		"-e", "DFS_RELAY_JS="+relayNode,
+		spec.Image, "sh", "-c", relayLauncher,
+	)
+	if err := step("create relay", create...); err != nil {
+		return err
+	}
+	// Second leg: default bridge gives ONLY the relay a route to the host-side proxy.
+	if err := step("network connect", "network", "connect", "bridge", relay); err != nil {
+		return err
+	}
+	return step("start relay", "start", relay)
+}
+
+// runAgent executes one container and force-removes it with a detached context.
+func (d *DockerRunner) runAgent(ctx context.Context, spec ContainerSpec, args []string) (ContainerResult, error) {
 	runCtx := ctx
 	var cancel context.CancelFunc
 	if spec.Timeout > 0 {
@@ -302,35 +398,95 @@ func (d *DockerRunner) Run(ctx context.Context, spec ContainerSpec) (ContainerRe
 		Duration:      dur,
 		TimedOut:      timedOut,
 	}
-	if cleanupErr != nil {
-		if timedOut {
-			return res, errors.Join(fmt.Errorf("%w: %s", ErrTimeout, spec.Name), cleanupErr)
-		}
-		return res, cleanupErr
-	}
+	base := runErr
 	if timedOut {
-		return res, fmt.Errorf("%w: %s after %s", ErrTimeout, spec.Name, dur.Round(time.Millisecond))
+		base = fmt.Errorf("%w: %s after %s", ErrTimeout, spec.Name, dur.Round(time.Millisecond))
 	}
-	return res, runErr
+	if cleanupErr == nil {
+		return res, base
+	}
+	return res, errors.Join(base, cleanupErr)
 }
 
+// forceRemove removes a container with a fresh bounded context. A failing `rm -f` is tolerated
+// when `ps` proves the container is absent (e.g. it was never created).
 func (d *DockerRunner) forceRemove(name string) error {
-	// Always use a fresh bounded context so parent cancellation/timeout cannot skip cleanup.
 	cleanCtx, cancel := context.WithTimeout(context.Background(), d.cleanupTimeout)
 	defer cancel()
 
-	if _, err := d.runner.Run(cleanCtx, "", nil, d.bin, "rm", "-f", name); err != nil {
-		return fmt.Errorf("%w: docker rm -f %s: %v", ErrCleanupFailed, name, err)
-	}
+	_, rmErr := d.runner.Run(cleanCtx, "", nil, d.bin, "rm", "-f", name)
 	psRes, psErr := d.runner.Run(cleanCtx, "", nil, d.bin, "ps", "-aq", "--filter", "name=^/"+name+"$")
 	if psErr != nil {
-		return fmt.Errorf("%w: docker ps verify %s: %v", ErrCleanupFailed, name, psErr)
+		return fmt.Errorf("%w: docker ps verify %s: %w", ErrCleanupFailed, name, errors.Join(rmErr, psErr))
 	}
 	if strings.TrimSpace(psRes.Stdout) != "" {
-		return fmt.Errorf("%w: container %s still present after rm -f", ErrCleanupFailed, name)
+		return fmt.Errorf("%w: container %s still present after rm -f (%v)", ErrCleanupFailed, name, rmErr)
 	}
 	return nil
 }
+
+// removeNetwork deletes the per-trial network and verifies it is gone.
+func (d *DockerRunner) removeNetwork(name string) error {
+	cleanCtx, cancel := context.WithTimeout(context.Background(), d.cleanupTimeout)
+	defer cancel()
+
+	_, rmErr := d.runner.Run(cleanCtx, "", nil, d.bin, "network", "rm", name)
+	lsRes, lsErr := d.runner.Run(cleanCtx, "", nil, d.bin, "network", "ls", "-q", "--filter", "name=^"+name+"$")
+	if lsErr != nil {
+		return fmt.Errorf("%w: docker network ls verify %s: %w", ErrCleanupFailed, name, errors.Join(rmErr, lsErr))
+	}
+	if strings.TrimSpace(lsRes.Stdout) != "" {
+		return fmt.Errorf("%w: network %s still present after rm (%v)", ErrCleanupFailed, name, rmErr)
+	}
+	return nil
+}
+
+const relayLauncher = `if command -v python3 >/dev/null 2>&1; then exec python3 -c "$DFS_RELAY_PY"; ` +
+	`elif command -v node >/dev/null 2>&1; then exec node -e "$DFS_RELAY_JS"; ` +
+	`else echo "dfs relay: neither python3 nor node in image" >&2; exit 127; fi`
+
+const relayPython = `import asyncio, os
+H = os.environ["DFS_RELAY_TARGET_HOST"]
+P = int(os.environ["DFS_RELAY_TARGET_PORT"])
+L = int(os.environ["DFS_RELAY_LISTEN_PORT"])
+async def pipe(r, w):
+    try:
+        while True:
+            d = await r.read(65536)
+            if not d:
+                break
+            w.write(d)
+            await w.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            w.close()
+        except Exception:
+            pass
+async def handle(r, w):
+    try:
+        ur, uw = await asyncio.open_connection(H, P)
+    except Exception:
+        w.close()
+        return
+    await asyncio.gather(pipe(r, uw), pipe(ur, w))
+async def main():
+    s = await asyncio.start_server(handle, "0.0.0.0", L)
+    async with s:
+        await s.serve_forever()
+asyncio.run(main())
+`
+
+const relayNode = `const net = require("net");
+const H = process.env.DFS_RELAY_TARGET_HOST, P = +process.env.DFS_RELAY_TARGET_PORT, L = +process.env.DFS_RELAY_LISTEN_PORT;
+net.createServer((c) => {
+  const u = net.connect(P, H);
+  const x = () => { c.destroy(); u.destroy(); };
+  c.on("error", x); u.on("error", x); c.on("close", x); u.on("close", x);
+  c.pipe(u); u.pipe(c);
+}).listen(L, "0.0.0.0");
+`
 
 func validateImageRef(ref string) bool {
 	ref = strings.TrimSpace(ref)

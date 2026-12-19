@@ -59,7 +59,22 @@ func isValidPatchRelPath(p string) bool {
 	return true
 }
 
-func collectTreeFiles(root string) (map[string][]byte, error) {
+// treeFile is a regular file captured from a tree walk.
+type treeFile struct {
+	data []byte
+	exec bool
+}
+
+func isExecPerm(m os.FileMode) bool { return m.Perm()&0o111 != 0 }
+
+func modeFor(exec bool) os.FileMode {
+	if exec {
+		return 0o755
+	}
+	return 0o644
+}
+
+func collectTreeFiles(root string) (map[string]treeFile, error) {
 	info, err := os.Lstat(root)
 	if err != nil {
 		return nil, err
@@ -71,7 +86,7 @@ func collectTreeFiles(root string) (map[string][]byte, error) {
 		return nil, fmt.Errorf("not a directory: %s", root)
 	}
 
-	files := map[string][]byte{}
+	files := map[string]treeFile{}
 	err = filepath.WalkDir(root, func(full string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -107,10 +122,18 @@ func collectTreeFiles(root string) (map[string][]byte, error) {
 		if err != nil {
 			return err
 		}
-		files[slash] = data
+		files[slash] = treeFile{data: data, exec: isExecPerm(li.Mode())}
 		return nil
 	})
 	return files, err
+}
+
+func writeFileMode(path string, data []byte, exec bool) error {
+	mode := modeFor(exec)
+	if err := os.WriteFile(path, data, mode); err != nil {
+		return err
+	}
+	return os.Chmod(path, mode) // defeat umask so 0o755/0o644 are exact
 }
 
 // CopyDir recursively copies regular files from src to dst while rejecting symlinks.
@@ -135,15 +158,23 @@ func CopyDir(src, dst string) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(target, files[rel], 0o600); err != nil {
+		if err := writeFileMode(target, files[rel].data, files[rel].exec); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func modeString(exec bool) string {
+	if exec {
+		return "100755"
+	}
+	return "100644"
+}
+
 // DiffPatch produces a deterministic unified diff between baselineDir and workDir,
-// excluding .git and Python cache artifacts, and rejecting any symlink.
+// excluding .git and Python cache artifacts, and rejecting any symlink. Created/deleted
+// empty files and executable-bit changes are carried as header-only entries with mode lines.
 func DiffPatch(baselineDir, workDir string) ([]byte, error) {
 	baseFiles, err := collectTreeFiles(baselineDir)
 	if err != nil {
@@ -168,44 +199,67 @@ func DiffPatch(baselineDir, workDir string) ([]byte, error) {
 
 	var out bytes.Buffer
 	for _, rel := range paths {
-		aData, inA := baseFiles[rel]
-		bData, inB := workFiles[rel]
-		if inA && inB && bytes.Equal(aData, bData) {
+		a, inA := baseFiles[rel]
+		b, inB := workFiles[rel]
+		if inA && inB && bytes.Equal(a.data, b.data) && a.exec == b.exec {
 			continue
 		}
 		if !isValidPatchRelPath(rel) {
 			return nil, fmt.Errorf("%w: unsafe path %q", ErrPatchFailed, rel)
 		}
-		aLabel := "a/" + rel
-		bLabel := "b/" + rel
-		if !inA {
+		if bytes.IndexByte(a.data, 0) >= 0 || bytes.IndexByte(b.data, 0) >= 0 {
+			return nil, fmt.Errorf("%w: binary (NUL) file not supported: %s", ErrPatchFailed, rel)
+		}
+		aLabel, bLabel := "a/"+rel, "b/"+rel
+		switch {
+		case !inA:
 			aLabel = "/dev/null"
-		}
-		if !inB {
+			fmt.Fprintf(&out, "new file mode %s\n", modeString(b.exec))
+		case !inB:
 			bLabel = "/dev/null"
-		}
-		aLines, aNoNL := splitLinesPreserveNL(aData)
-		bLines, bNoNL := splitLinesPreserveNL(bData)
-		hunks := buildUnifiedHunks(aLines, aNoNL, bLines, bNoNL, 3)
-		if len(hunks) == 0 {
-			continue
+			fmt.Fprintf(&out, "deleted file mode %s\n", modeString(a.exec))
+		case a.exec != b.exec:
+			fmt.Fprintf(&out, "old mode %s\nnew mode %s\n", modeString(a.exec), modeString(b.exec))
 		}
 		fmt.Fprintf(&out, "--- %s\n+++ %s\n", aLabel, bLabel)
-		for _, h := range hunks {
+		for _, h := range buildUnifiedHunks(splitLines(a.data), splitLines(b.data), 3) {
 			out.WriteString(h)
 		}
 	}
 	return out.Bytes(), nil
 }
 
-func splitLinesPreserveNL(data []byte) ([]string, bool) {
+// lineTok is one logical line; noNL marks a final line lacking a trailing newline.
+// Carriage returns stay part of the text so CRLF files round-trip byte-exactly.
+type lineTok struct {
+	text string
+	noNL bool
+}
+
+func splitLines(data []byte) []lineTok {
 	if len(data) == 0 {
-		return nil, false
+		return nil
 	}
-	norm := strings.ReplaceAll(string(data), "\r\n", "\n")
-	noNL := !strings.HasSuffix(norm, "\n")
-	norm = strings.TrimSuffix(norm, "\n")
-	return strings.Split(norm, "\n"), noNL
+	s := string(data)
+	noNL := !strings.HasSuffix(s, "\n")
+	parts := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	toks := make([]lineTok, len(parts))
+	for i, p := range parts {
+		toks[i] = lineTok{text: p}
+	}
+	toks[len(toks)-1].noNL = noNL
+	return toks
+}
+
+func joinLines(toks []lineTok) []byte {
+	var sb strings.Builder
+	for i, t := range toks {
+		sb.WriteString(t.text)
+		if !(t.noNL && i == len(toks)-1) {
+			sb.WriteByte('\n')
+		}
+	}
+	return []byte(sb.String())
 }
 
 type diffOp struct {
@@ -214,8 +268,8 @@ type diffOp struct {
 	noNL bool
 }
 
-func buildUnifiedHunks(aLines []string, aNoNL bool, bLines []string, bNoNL bool, context int) []string {
-	ops := diffLines(aLines, aNoNL, bLines, bNoNL)
+func buildUnifiedHunks(a, b []lineTok, context int) []string {
+	ops := diffLines(a, b)
 	type rangeIdx struct{ start, end int }
 	var changes []int
 	for i, op := range ops {
@@ -240,7 +294,7 @@ func buildUnifiedHunks(aLines []string, aNoNL bool, bLines []string, bNoNL bool,
 	}
 	groups = append(groups, cur)
 
-	// Precompute 1-based line positions prior to each op index.
+	// 1-based line positions prior to each op index.
 	aPos := make([]int, len(ops)+1)
 	bPos := make([]int, len(ops)+1)
 	ai, bi := 1, 1
@@ -268,13 +322,12 @@ func buildUnifiedHunks(aLines []string, aNoNL bool, bLines []string, bNoNL bool,
 				bCount++
 			}
 		}
-		aStart := aPos[g.start]
-		bStart := bPos[g.start]
+		aStart, bStart := aPos[g.start], bPos[g.start]
 		if aCount == 0 {
-			aStart = 0
+			aStart-- // empty range is addressed as "after line N"
 		}
 		if bCount == 0 {
-			bStart = 0
+			bStart--
 		}
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "@@ -%d,%d +%d,%d @@\n", aStart, aCount, bStart, bCount)
@@ -292,33 +345,31 @@ func buildUnifiedHunks(aLines []string, aNoNL bool, bLines []string, bNoNL bool,
 	return hunks
 }
 
-func diffLines(a []string, aNoNL bool, b []string, bNoNL bool) []diffOp {
+// diffLines diffs whole line tokens; a line with and without a trailing newline are different tokens,
+// so EOF-newline changes surface as an explicit -/+ pair with the marker on the right side.
+func diffLines(a, b []lineTok) []diffOp {
 	prefix := 0
-	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] &&
-		!(prefix == len(a)-1 && aNoNL != bNoNL && prefix == len(b)-1) {
+	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
 		prefix++
 	}
 	aEnd, bEnd := len(a), len(b)
-	for aEnd > prefix && bEnd > prefix && a[aEnd-1] == b[bEnd-1] &&
-		!(aEnd == len(a) && bEnd == len(b) && aNoNL != bNoNL) {
+	for aEnd > prefix && bEnd > prefix && a[aEnd-1] == b[bEnd-1] {
 		aEnd--
 		bEnd--
 	}
 
 	var ops []diffOp
 	for i := 0; i < prefix; i++ {
-		ops = append(ops, diffOp{' ', a[i], i == len(a)-1 && aNoNL && i == len(b)-1 && bNoNL})
+		ops = append(ops, diffOp{' ', a[i].text, a[i].noNL})
 	}
-
-	aMid := a[prefix:aEnd]
-	bMid := b[prefix:bEnd]
+	aMid, bMid := a[prefix:aEnd], b[prefix:bEnd]
 	m, n := len(aMid), len(bMid)
 	if m == 0 || n == 0 || m*n > 4_000_000 {
-		for i, line := range aMid {
-			ops = append(ops, diffOp{'-', line, prefix+i == len(a)-1 && aNoNL})
+		for _, t := range aMid {
+			ops = append(ops, diffOp{'-', t.text, t.noNL})
 		}
-		for j, line := range bMid {
-			ops = append(ops, diffOp{'+', line, prefix+j == len(b)-1 && bNoNL})
+		for _, t := range bMid {
+			ops = append(ops, diffOp{'+', t.text, t.noNL})
 		}
 	} else {
 		dp := make([][]int, m+1)
@@ -327,41 +378,34 @@ func diffLines(a []string, aNoNL bool, b []string, bNoNL bool) []diffOp {
 		}
 		for i := m - 1; i >= 0; i-- {
 			for j := n - 1; j >= 0; j-- {
-				if aMid[i] == bMid[j] {
+				switch {
+				case aMid[i] == bMid[j]:
 					dp[i][j] = dp[i+1][j+1] + 1
-				} else if dp[i+1][j] >= dp[i][j+1] {
+				case dp[i+1][j] >= dp[i][j+1]:
 					dp[i][j] = dp[i+1][j]
-				} else {
+				default:
 					dp[i][j] = dp[i][j+1]
 				}
 			}
 		}
 		i, j := 0, 0
 		for i < m || j < n {
-			if i < m && j < n && aMid[i] == bMid[j] {
-				aLastNoNL := prefix+i == len(a)-1 && aNoNL
-				bLastNoNL := prefix+j == len(b)-1 && bNoNL
-				if aLastNoNL == bLastNoNL {
-					ops = append(ops, diffOp{' ', aMid[i], aLastNoNL})
-					i++
-					j++
-					continue
-				}
-			}
-			if i < m && (j == n || dp[i+1][j] >= dp[i][j+1]) {
-				ops = append(ops, diffOp{'-', aMid[i], prefix+i == len(a)-1 && aNoNL})
+			switch {
+			case i < m && j < n && aMid[i] == bMid[j]:
+				ops = append(ops, diffOp{' ', aMid[i].text, aMid[i].noNL})
 				i++
-			} else {
-				ops = append(ops, diffOp{'+', bMid[j], prefix+j == len(b)-1 && bNoNL})
+				j++
+			case i < m && (j == n || dp[i+1][j] >= dp[i][j+1]):
+				ops = append(ops, diffOp{'-', aMid[i].text, aMid[i].noNL})
+				i++
+			default:
+				ops = append(ops, diffOp{'+', bMid[j].text, bMid[j].noNL})
 				j++
 			}
 		}
 	}
-
-	for k := 0; k < len(a)-aEnd; k++ {
-		ai := aEnd + k
-		bi := bEnd + k
-		ops = append(ops, diffOp{' ', a[ai], ai == len(a)-1 && aNoNL && bi == len(b)-1 && bNoNL})
+	for k := aEnd; k < len(a); k++ {
+		ops = append(ops, diffOp{' ', a[k].text, a[k].noNL})
 	}
 	return ops
 }
@@ -378,12 +422,16 @@ type filePatch struct {
 	oldPath string
 	newPath string
 	hunks   []patchHunk
+	mode    os.FileMode // 0 = unspecified
 }
 
 // ApplyPatch applies a unified diff cleanly onto targetDir, validating all paths and context lines.
 func ApplyPatch(targetDir string, patch []byte) error {
 	if len(bytes.TrimSpace(patch)) == 0 {
 		return nil
+	}
+	if bytes.IndexByte(patch, 0) >= 0 {
+		return fmt.Errorf("%w: binary (NUL) patch not supported", ErrPatchFailed)
 	}
 	files, err := parseUnifiedPatch(patch)
 	if err != nil {
@@ -397,12 +445,30 @@ func ApplyPatch(targetDir string, patch []byte) error {
 	return nil
 }
 
+func parseModeLine(line, prefix string) (os.FileMode, bool) {
+	v, ok := strings.CutPrefix(line, prefix)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(strings.TrimSpace(v), 8, 32)
+	if err != nil {
+		return 0, false
+	}
+	return modeFor(n&0o111 != 0), true
+}
+
 func parseUnifiedPatch(patch []byte) ([]filePatch, error) {
-	lines := strings.Split(strings.ReplaceAll(string(patch), "\r\n", "\n"), "\n")
+	lines := strings.Split(string(patch), "\n")
 	var out []filePatch
+	var pendingMode os.FileMode
 	i := 0
 	for i < len(lines) {
-		line := lines[i]
+		line := strings.TrimRight(lines[i], "\r")
+		if m, ok := parseModeLine(line, "new file mode "); ok {
+			pendingMode = m
+		} else if m, ok := parseModeLine(line, "new mode "); ok {
+			pendingMode = m
+		}
 		if !strings.HasPrefix(line, "--- ") {
 			i++
 			continue
@@ -411,7 +477,7 @@ func parseUnifiedPatch(patch []byte) ([]filePatch, error) {
 		if i+1 >= len(lines) || !strings.HasPrefix(lines[i+1], "+++ ") {
 			return nil, fmt.Errorf("%w: missing +++ header after %q", ErrPatchFailed, oldRaw)
 		}
-		newRaw := strings.TrimSpace(strings.TrimPrefix(lines[i+1], "+++ "))
+		newRaw := strings.TrimSpace(strings.TrimPrefix(strings.TrimRight(lines[i+1], "\r"), "+++ "))
 		i += 2
 
 		oldPath := stripDiffPrefix(oldRaw, "a/")
@@ -426,7 +492,8 @@ func parseUnifiedPatch(patch []byte) ([]filePatch, error) {
 			return nil, fmt.Errorf("%w: unsafe target path %q", ErrPatchFailed, newPath)
 		}
 
-		fp := filePatch{oldPath: oldPath, newPath: newPath}
+		fp := filePatch{oldPath: oldPath, newPath: newPath, mode: pendingMode}
+		pendingMode = 0
 		for i < len(lines) && strings.HasPrefix(lines[i], "@@ ") {
 			h, nextIdx, err := parseHunk(lines, i)
 			if err != nil {
@@ -453,14 +520,15 @@ func stripDiffPrefix(raw, prefix string) string {
 	return strings.TrimPrefix(p, prefix)
 }
 
+// parseHunk consumes exactly oldCount old-side and newCount new-side lines (plus "\ No newline"
+// markers), so hunk bodies such as "--- x" (a deleted "-- x") or "+++ y" are never mistaken for headers.
 func parseHunk(lines []string, start int) (patchHunk, int, error) {
-	hdr := lines[start]
+	hdr := strings.TrimRight(lines[start], "\r")
 	endHdr := strings.Index(hdr[3:], " @@")
 	if endHdr < 0 {
 		return patchHunk{}, 0, fmt.Errorf("%w: invalid hunk header %q", ErrPatchFailed, hdr)
 	}
-	spec := strings.TrimSpace(hdr[3 : 3+endHdr])
-	parts := strings.Fields(spec)
+	parts := strings.Fields(strings.TrimSpace(hdr[3 : 3+endHdr]))
 	if len(parts) != 2 || !strings.HasPrefix(parts[0], "-") || !strings.HasPrefix(parts[1], "+") {
 		return patchHunk{}, 0, fmt.Errorf("%w: malformed hunk range %q", ErrPatchFailed, hdr)
 	}
@@ -473,29 +541,40 @@ func parseHunk(lines []string, start int) (patchHunk, int, error) {
 		return patchHunk{}, 0, err
 	}
 	h := patchHunk{oldStart: oldStart, oldCount: oldCount, newStart: newStart, newCount: newCount}
+	oldSeen, newSeen := 0, 0
 	i := start + 1
 	for i < len(lines) {
 		ln := lines[i]
-		if strings.HasPrefix(ln, "@@ ") || strings.HasPrefix(ln, "--- ") || strings.HasPrefix(ln, "diff --git ") {
-			break
-		}
-		if ln == `\ No newline at end of file` {
+		if strings.TrimRight(ln, "\r") == `\ No newline at end of file` {
 			if len(h.lines) > 0 {
 				h.lines[len(h.lines)-1].noNL = true
 			}
 			i++
 			continue
 		}
-		if ln == "" {
-			i++
-			continue
+		if oldSeen >= oldCount && newSeen >= newCount {
+			break
 		}
-		kind := ln[0]
-		if kind != ' ' && kind != '-' && kind != '+' {
+		kind, text := byte(' '), ""
+		if ln != "" { // an empty line inside a hunk is an empty context line (whitespace-stripped patch)
+			kind, text = ln[0], ln[1:]
+		}
+		switch kind {
+		case ' ':
+			oldSeen++
+			newSeen++
+		case '-':
+			oldSeen++
+		case '+':
+			newSeen++
+		default:
 			return patchHunk{}, 0, fmt.Errorf("%w: invalid hunk line %q", ErrPatchFailed, ln)
 		}
-		h.lines = append(h.lines, diffOp{kind: kind, text: ln[1:]})
+		h.lines = append(h.lines, diffOp{kind: kind, text: text})
 		i++
+	}
+	if oldSeen != oldCount || newSeen != newCount {
+		return patchHunk{}, 0, fmt.Errorf("%w: hunk %q declares -%d +%d lines but has -%d +%d", ErrPatchFailed, hdr, oldCount, newCount, oldSeen, newSeen)
 	}
 	return h, i, nil
 }
@@ -516,22 +595,74 @@ func parseRange(s string) (start, count int, err error) {
 	return start, count, nil
 }
 
+// checkParentsConfined rejects any existing parent component of rel (inside targetDir) that is a
+// symlink, junction/irregular entry, or non-directory, so writes can never be redirected outside.
+func checkParentsConfined(targetDir, rel string) error {
+	dir := filepath.Dir(filepath.FromSlash(rel))
+	if dir == "." {
+		return nil
+	}
+	cur := targetDir
+	for _, seg := range strings.Split(dir, string(filepath.Separator)) {
+		cur = filepath.Join(cur, seg)
+		li, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // remaining components will be freshly created by us
+		}
+		if err != nil {
+			return err
+		}
+		if li.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return fmt.Errorf("%w: parent component %s of %s", ErrSymlinkEscape, seg, rel)
+		}
+		if !li.IsDir() {
+			return fmt.Errorf("%w: parent component %s of %s is not a directory", ErrPatchFailed, seg, rel)
+		}
+	}
+	return nil
+}
+
 func applyFilePatch(targetDir string, fp filePatch) error {
+	for _, rel := range []string{fp.oldPath, fp.newPath} {
+		if rel == "/dev/null" {
+			continue
+		}
+		if err := checkParentsConfined(targetDir, rel); err != nil {
+			return err
+		}
+	}
+
 	// Deletion.
 	if fp.newPath == "/dev/null" {
 		full := filepath.Join(targetDir, filepath.FromSlash(fp.oldPath))
-		if li, err := os.Lstat(full); err == nil {
-			if err := checkNoSymlinkMode(li.Mode(), fp.oldPath); err != nil {
-				return err
-			}
-		} else if errors.Is(err, os.ErrNotExist) {
+		li, err := os.Lstat(full)
+		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("%w: cannot delete missing file %s", ErrPatchFailed, fp.oldPath)
+		}
+		if err != nil {
+			return err
+		}
+		if err := checkNoSymlinkMode(li.Mode(), fp.oldPath); err != nil {
+			return err
 		}
 		return os.Remove(full)
 	}
 
-	var curLines []string
-	if fp.oldPath != "/dev/null" {
+	dstFull := filepath.Join(targetDir, filepath.FromSlash(fp.newPath))
+	dstInfo, dstErr := os.Lstat(dstFull)
+	dstExists := dstErr == nil
+	if dstExists {
+		if err := checkNoSymlinkMode(dstInfo.Mode(), fp.newPath); err != nil {
+			return err
+		}
+	}
+
+	var cur []lineTok
+	if fp.oldPath == "/dev/null" {
+		if dstExists {
+			return fmt.Errorf("%w: cannot create %s: already exists", ErrPatchFailed, fp.newPath)
+		}
+	} else {
 		srcFull := filepath.Join(targetDir, filepath.FromSlash(fp.oldPath))
 		li, err := os.Lstat(srcFull)
 		if err != nil {
@@ -544,63 +675,51 @@ func applyFilePatch(targetDir string, fp filePatch) error {
 		if err != nil {
 			return fmt.Errorf("%w: read %s: %v", ErrPatchFailed, fp.oldPath, err)
 		}
-		curLines, _ = splitLinesPreserveNL(raw)
+		if bytes.IndexByte(raw, 0) >= 0 {
+			return fmt.Errorf("%w: binary (NUL) file not supported: %s", ErrPatchFailed, fp.oldPath)
+		}
+		cur = splitLines(raw)
 	}
 
-	var result []string
-	outNoNL := false
+	var result []lineTok
 	cursor := 0
 	for _, h := range fp.hunks {
-		startIdx := h.oldStart - 1
-		if h.oldStart == 0 {
-			startIdx = 0
+		startIdx := max(0, h.oldStart-1)
+		if h.oldCount == 0 {
+			startIdx = h.oldStart // pure insertion: "after line oldStart"
 		}
-		if startIdx < cursor || startIdx > len(curLines) {
-			return fmt.Errorf("%w: hunk out of range for %s (start=%d len=%d)", ErrPatchFailed, fp.newPath, h.oldStart, len(curLines))
+		if startIdx < cursor || startIdx > len(cur) {
+			return fmt.Errorf("%w: hunk out of range for %s (start=%d len=%d)", ErrPatchFailed, fp.newPath, h.oldStart, len(cur))
 		}
-		result = append(result, curLines[cursor:startIdx]...)
+		result = append(result, cur[cursor:startIdx]...)
 		idx := startIdx
 		for _, op := range h.lines {
 			switch op.kind {
 			case ' ':
-				if idx >= len(curLines) || curLines[idx] != op.text {
+				if idx >= len(cur) || cur[idx].text != op.text {
 					return fmt.Errorf("%w: context mismatch in %s at line %d", ErrPatchFailed, fp.newPath, idx+1)
 				}
-				result = append(result, curLines[idx])
-				outNoNL = op.noNL
+				result = append(result, cur[idx])
 				idx++
 			case '-':
-				if idx >= len(curLines) || curLines[idx] != op.text {
+				if idx >= len(cur) || cur[idx].text != op.text {
 					return fmt.Errorf("%w: delete mismatch in %s at line %d", ErrPatchFailed, fp.newPath, idx+1)
 				}
 				idx++
 			case '+':
-				result = append(result, op.text)
-				outNoNL = op.noNL
+				result = append(result, lineTok{text: op.text, noNL: op.noNL})
 			}
 		}
 		cursor = idx
 	}
-	if cursor < len(curLines) {
-		result = append(result, curLines[cursor:]...)
-		outNoNL = false
-	}
+	result = append(result, cur[cursor:]...)
 
-	dstFull := filepath.Join(targetDir, filepath.FromSlash(fp.newPath))
-	if li, err := os.Lstat(dstFull); err == nil {
-		if err := checkNoSymlinkMode(li.Mode(), fp.newPath); err != nil {
-			return err
-		}
-	}
 	if err := os.MkdirAll(filepath.Dir(dstFull), 0o755); err != nil {
 		return err
 	}
-	var payload string
-	if len(result) > 0 {
-		payload = strings.Join(result, "\n")
-		if !outNoNL {
-			payload += "\n"
-		}
+	exec := fp.mode != 0 && fp.mode&0o111 != 0
+	if dstExists && fp.mode == 0 {
+		exec = isExecPerm(dstInfo.Mode())
 	}
-	return os.WriteFile(dstFull, []byte(payload), 0o600)
+	return writeFileMode(dstFull, joinLines(result), exec)
 }

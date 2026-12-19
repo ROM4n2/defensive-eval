@@ -220,27 +220,18 @@ func TestDiffPatchAndApplyPatchRoundTripAndExclusions(t *testing.T) {
 
 func TestDiffPatchRejectsSymlinkEscape(t *testing.T) {
 	outside := t.TempDir()
-	outsideFile := filepath.Join(outside, "secret.txt")
-	if err := os.WriteFile(outsideFile, []byte("top-secret\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("top-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	base := t.TempDir()
 	work := t.TempDir()
-	linkPath := filepath.Join(work, "leak.txt")
-	if err := os.Symlink(outsideFile, linkPath); err != nil {
-		// On unprivileged Windows symlink creation can fail with EPRIV; test via symlink dir or report skip cleanly?
-		// Wait: never add t.Skip markers! Test using a real symlink only when OS permits, otherwise skip is forbidden by DFS.
-		// Better: let's fail only if symlink creation succeeded and DiffPatch missed it, or verify direct symlink guard helper.
-		if _, err := os.Lstat(linkPath); err != nil {
-			// Verify the exported guard rejects symlink mode bits directly.
-			if err := checkNoSymlinkMode(os.ModeSymlink, "leak.txt"); !errors.Is(err, ErrSymlinkEscape) {
-				t.Fatalf("expected ErrSymlinkEscape from mode guard, got %v", err)
-			}
-			return
-		}
-		t.Fatal(err)
-	}
+	// Real link (symlink, or junction on unprivileged Windows) inside the walked tree.
+	makeDirLink(t, filepath.Join(work, "leak"), outside)
 	if _, err := DiffPatch(base, work); !errors.Is(err, ErrSymlinkEscape) {
-		t.Fatalf("expected ErrSymlinkEscape, got %v", err)
+		t.Fatalf("expected ErrSymlinkEscape from real tree walk, got %v", err)
+	}
+	// The mode-bit guard is still exercised directly.
+	if err := checkNoSymlinkMode(os.ModeSymlink, "leak.txt"); !errors.Is(err, ErrSymlinkEscape) {
+		t.Fatalf("expected ErrSymlinkEscape from mode guard, got %v", err)
 	}
 }
