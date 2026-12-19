@@ -136,11 +136,15 @@ var teardownTimeout = 10 * time.Second
 
 // detachedTeardownCtx returns a bounded context that keeps base values but ignores base
 // cancellation, so cleanup still completes when the caller is cancelled mid-teardown.
-func detachedTeardownCtx(base context.Context) (context.Context, context.CancelFunc) {
+func detachedTeardownCtx(base context.Context, timeout ...time.Duration) (context.Context, context.CancelFunc) {
 	if base == nil {
 		base = context.Background()
 	}
-	return context.WithTimeout(context.WithoutCancel(base), teardownTimeout)
+	d := teardownTimeout
+	if len(timeout) > 0 && timeout[0] > 0 {
+		d = timeout[0]
+	}
+	return context.WithTimeout(context.WithoutCancel(base), d)
 }
 
 // ChargeErrors returns a snapshot of errors returned by OnCharge callbacks.
@@ -330,10 +334,12 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request, codec Codec) {
 	var respBuf bytes.Buffer
 	respOverflow := false
 	streamCleanEOF := false
+	var readErr error
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 32*1024)
 	for {
-		n, readErr := upResp.Body.Read(buf)
+		var n int
+		n, readErr = upResp.Body.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
 			if !respOverflow {
@@ -354,18 +360,28 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request, codec Codec) {
 		}
 	}
 
+	contentType := upResp.Header.Get("Content-Type")
 	var parsed ParsedResponse
-	if streamCleanEOF && !respOverflow {
-		parsed = codec.ParseResponse(upResp.Header.Get("Content-Type"), respBuf.Bytes())
+	if !respOverflow && respBuf.Len() > 0 {
+		parsed = codec.ParseResponse(contentType, respBuf.Bytes())
 	}
 	var costPtr *int64
-	if streamCleanEOF && !respOverflow && parsed.Usage.Complete {
-		price, ok := p.resolvePrice(r.Context(), parsed.Model, prePrice, hasPrePrice)
+	streamOK := streamCleanEOF || (isSSE(contentType, respBuf.Bytes()) && errors.Is(readErr, context.Canceled))
+	if !respOverflow && parsed.Usage.Complete && streamOK {
+		priceCtx, cancelPrice := detachedTeardownCtx(r.Context(), 5*time.Second)
+		price, ok := p.resolvePrice(priceCtx, parsed.Model, prePrice, hasPrePrice)
+		cancelPrice()
 		if ok {
 			if cost, cErr := ComputeCostNanoUSD(price, parsed.Usage); cErr == nil {
 				costPtr = &cost
 			}
 		}
+	}
+	var recErr string
+	if respOverflow {
+		recErr = fmt.Sprintf("response body exceeded %d byte metering buffer", maxRespBuf)
+	} else if !streamCleanEOF && !parsed.Usage.Complete && readErr != nil {
+		recErr = readErr.Error()
 	}
 	rec := ChargeRecord{
 		LocalRequestID: localReqID,
@@ -377,6 +393,7 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request, codec Codec) {
 		CostNanoUSD:    costPtr,
 		StatusCode:     upResp.StatusCode,
 		DurationMS:     max(int64(1), time.Since(started).Milliseconds()),
+		Error:          recErr,
 	}
 	p.recordCharge(rec)
 }

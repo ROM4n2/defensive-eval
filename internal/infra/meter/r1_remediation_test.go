@@ -336,6 +336,177 @@ func TestProxyCloseSurvivesParentCancelAndFallsBackToHardClose(t *testing.T) {
 	}
 }
 
+type ctxCheckingPriceSource struct {
+	mu      sync.Mutex
+	seenErr []error
+	table   PriceTable
+}
+
+func (s *ctxCheckingPriceSource) LookupPrice(ctx context.Context, model string) (ModelPrice, bool) {
+	s.mu.Lock()
+	s.seenErr = append(s.seenErr, ctx.Err())
+	s.mu.Unlock()
+	if ctx.Err() != nil {
+		return ModelPrice{}, false
+	}
+	p, ok := s.table[model]
+	return p, ok
+}
+
+func TestProxyOpenAIChatSSEPostDoneAndMidStreamDisconnect(t *testing.T) {
+	servedPrice := ModelPrice{InputPer1MNanoUSD: 10_000_000_000, OutputPer1MNanoUSD: 20_000_000_000} // $10/$20 per 1M
+	src := &ctxCheckingPriceSource{
+		table: PriceTable{
+			"m-served": servedPrice,
+		},
+	}
+	cat, err := NewPriceCatalog(PriceTable{"m-req": {InputPer1MNanoUSD: 1_000_000_000, OutputPer1MNanoUSD: 1_000_000_000}}, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	readUntil := func(t *testing.T, r io.Reader, marker string) {
+		t.Helper()
+		var acc strings.Builder
+		buf := make([]byte, 4096)
+		for {
+			n, rErr := r.Read(buf)
+			if n > 0 {
+				acc.Write(buf[:n])
+				if strings.Contains(acc.String(), marker) {
+					return
+				}
+			}
+			if rErr != nil {
+				t.Fatalf("stream ended before marker %q: %v (got %q)", marker, rErr, acc.String())
+			}
+		}
+	}
+
+	t.Run("post-DONE disconnect bills exact cost", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl := w.(http.Flusher)
+			_, _ = io.WriteString(w, sseData(`{"id":"chatcmpl-1","model":"m-served","usage":{"prompt_tokens":100,"completion_tokens":50}}`)+sseData("[DONE]"))
+			fl.Flush()
+			// Hold connection open after [DONE] until client cancels (no EOF sent).
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		}))
+		defer upstream.Close()
+
+		chargeCh := make(chan ChargeRecord, 1)
+		proxy, err := StartProxy(ProxyConfig{
+			ListenAddr:   "127.0.0.1:0",
+			UpstreamBase: upstream.URL + "/v1",
+			Catalog:      cat,
+			OnCharge: func(_ context.Context, rec ChargeRecord) error {
+				chargeCh <- rec
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer proxy.Close(t.Context())
+
+		clientCtx, cancelClient := context.WithCancel(t.Context())
+		defer cancelClient()
+		req, _ := http.NewRequestWithContext(clientCtx, http.MethodPost, proxy.BaseURL()+"/v1/chat/completions", bytes.NewBufferString(`{"model":"m-req","stream":true}`))
+		req.Header.Set("Authorization", "Bearer "+proxy.ProxyToken())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readUntil(t, resp.Body, "data: [DONE]")
+		cancelClient()
+		_ = resp.Body.Close()
+
+		var rec ChargeRecord
+		select {
+		case rec = <-chargeCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ChargeRecord")
+		}
+		if !rec.Usage.Complete {
+			t.Fatalf("expected Usage.Complete=true on post-DONE disconnect, got %+v (err=%q)", rec, rec.Error)
+		}
+		wantCost := int64(2_000_000) // 100*10_000 + 50*20_000
+		if rec.CostNanoUSD == nil || *rec.CostNanoUSD != wantCost {
+			t.Fatalf("CostNanoUSD = %v, want %d (rec=%+v)", rec.CostNanoUSD, wantCost, rec)
+		}
+		if rec.Error != "" {
+			t.Fatalf("expected empty rec.Error on post-DONE billed stream, got %q", rec.Error)
+		}
+		src.mu.Lock()
+		defer src.mu.Unlock()
+		if len(src.seenErr) == 0 || src.seenErr[len(src.seenErr)-1] != nil {
+			t.Fatalf("resolvePrice received cancelled context: %v", src.seenErr)
+		}
+	})
+
+	t.Run("mid-stream disconnect stays incomplete with error", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl := w.(http.Flusher)
+			_, _ = io.WriteString(w, sseData(`{"id":"chatcmpl-2","model":"m-served","usage":{"prompt_tokens":100,"completion_tokens":50}}`))
+			fl.Flush()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		}))
+		defer upstream.Close()
+
+		chargeCh := make(chan ChargeRecord, 1)
+		proxy, err := StartProxy(ProxyConfig{
+			ListenAddr:   "127.0.0.1:0",
+			UpstreamBase: upstream.URL + "/v1",
+			Catalog:      cat,
+			OnCharge: func(_ context.Context, rec ChargeRecord) error {
+				chargeCh <- rec
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer proxy.Close(t.Context())
+
+		clientCtx, cancelClient := context.WithCancel(t.Context())
+		defer cancelClient()
+		req, _ := http.NewRequestWithContext(clientCtx, http.MethodPost, proxy.BaseURL()+"/v1/chat/completions", bytes.NewBufferString(`{"model":"m-req","stream":true}`))
+		req.Header.Set("Authorization", "Bearer "+proxy.ProxyToken())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readUntil(t, resp.Body, `"chatcmpl-2"`)
+		cancelClient()
+		_ = resp.Body.Close()
+
+		var rec ChargeRecord
+		select {
+		case rec = <-chargeCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ChargeRecord")
+		}
+		if rec.Usage.Complete {
+			t.Fatalf("expected Usage.Complete=false on mid-stream disconnect, got %+v", rec)
+		}
+		if rec.CostNanoUSD != nil {
+			t.Fatalf("expected nil CostNanoUSD on mid-stream disconnect, got %d", *rec.CostNanoUSD)
+		}
+		if rec.Error == "" {
+			t.Fatalf("expected non-empty rec.Error on mid-stream disconnect, got empty (%+v)", rec)
+		}
+	})
+}
+
 func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)

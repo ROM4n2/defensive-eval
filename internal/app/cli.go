@@ -436,7 +436,14 @@ func cmdInspect(args []string, deps Deps) error {
 				if c.CostNanoUSD != nil {
 					cStr = "$" + meter.FormatNanoUSD(*c.CostNanoUSD)
 				}
-				fmt.Fprintf(deps.Stdout, "  - %s [%s] %s in=%d out=%d cost=%s\n", c.LocalRequestID, c.Protocol, c.ServedModel, c.InputTokens, c.OutputTokens, cStr)
+				extra := ""
+				if c.StatusCode != 200 {
+					extra += fmt.Sprintf(" status=%d", c.StatusCode)
+				}
+				if c.Error != "" {
+					extra += fmt.Sprintf(" err=%s", c.Error)
+				}
+				fmt.Fprintf(deps.Stdout, "  - %s [%s] %s in=%d out=%d cost=%s%s\n", c.LocalRequestID, c.Protocol, c.ServedModel, c.InputTokens, c.OutputTokens, cStr, extra)
 			}
 		}
 		for _, rc := range it.Rescores {

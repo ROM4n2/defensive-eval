@@ -25,6 +25,7 @@ func TestMagpieProviderIssueRevokeDetachedAndPriceParsing(t *testing.T) {
 	sr := &stubCmdRunner{out: `{"id":"gk_123","key":"sk-ephem-1","expires":"2026-12-19T01:00:00Z"}`}
 	mp := NewMagpieProvider(MagpieOptions{
 		Bin:      "magpie",
+		BaseURL:  "http://127.0.0.1:3425",
 		Runner:   sr,
 		Accounts: []string{"acct-1"},
 	})
@@ -111,6 +112,45 @@ type funcRunner func(ctx context.Context, name string, args ...string) (CmdResul
 
 func (f funcRunner) Run(ctx context.Context, _ string, _ []string, name string, args ...string) (CmdResult, error) {
 	return f(ctx, name, args...)
+}
+
+func TestMagpieDefaultBaseURLAndStatusPortDetection(t *testing.T) {
+	// Fallback to 3425 when `magpie status` fails.
+	failRunner := &stubCmdRunner{err: errors.New("status unavailable")}
+	mpDefault := NewMagpieProvider(MagpieOptions{Bin: "magpie", Runner: failRunner})
+	if got := mpDefault.BaseURL(); got != "http://127.0.0.1:3425" {
+		t.Fatalf("default BaseURL() = %q, want %q", got, "http://127.0.0.1:3425")
+	}
+
+	// Detect custom listen address from `magpie status` with bounded <=2s timeout.
+	var gotDeadline bool
+	var gotWithin2s bool
+	statusRunner := funcRunner(func(ctx context.Context, name string, args ...string) (CmdResult, error) {
+		if name != "magpie" || len(args) != 1 || args[0] != "status" {
+			return CmdResult{}, errors.New("unexpected command")
+		}
+		dl, ok := ctx.Deadline()
+		gotDeadline = ok
+		gotWithin2s = ok && time.Until(dl) <= 2*time.Second
+		return CmdResult{Stdout: "magpie serves the gateway on 127.0.0.1:4199\n", ExitCode: 0}, nil
+	})
+	mpDetected := NewMagpieProvider(MagpieOptions{Bin: "magpie", Runner: statusRunner})
+	if got := mpDetected.BaseURL(); got != "http://127.0.0.1:4199" {
+		t.Fatalf("detected BaseURL() = %q, want %q", got, "http://127.0.0.1:4199")
+	}
+	if !gotDeadline || !gotWithin2s {
+		t.Fatalf("status probe deadline invalid: hasDeadline=%v within2s=%v", gotDeadline, gotWithin2s)
+	}
+
+	// Explicit BaseURL skips status probe entirely.
+	explicitRunner := &stubCmdRunner{out: "magpie serves the gateway on 127.0.0.1:4199\n"}
+	mpExplicit := NewMagpieProvider(MagpieOptions{Bin: "magpie", BaseURL: "http://127.0.0.1:9999", Runner: explicitRunner})
+	if got := mpExplicit.BaseURL(); got != "http://127.0.0.1:9999" {
+		t.Fatalf("explicit BaseURL() = %q, want %q", got, "http://127.0.0.1:9999")
+	}
+	if len(explicitRunner.calls) != 0 {
+		t.Fatalf("explicit BaseURL probed status unexpectedly: %v", explicitRunner.calls)
+	}
 }
 
 func TestRevokeKeySurvivesParentCancelMidTeardown(t *testing.T) {

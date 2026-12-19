@@ -27,19 +27,23 @@ type MagpieProvider struct {
 	accounts []string
 }
 
+const defaultMagpieBaseURL = "http://127.0.0.1:3425"
+
+var magpieStatusAddrRe = regexp.MustCompile(`serves the gateway on (\S+)`)
+
 // NewMagpieProvider builds a MagpieProvider with safe defaults.
 func NewMagpieProvider(opts MagpieOptions) *MagpieProvider {
 	bin := strings.TrimSpace(opts.Bin)
 	if bin == "" {
 		bin = "magpie"
 	}
-	baseURL := strings.TrimSpace(opts.BaseURL)
-	if baseURL == "" {
-		baseURL = "http://127.0.0.1:4196"
-	}
 	runner := opts.Runner
 	if runner == nil {
 		runner = DefaultCmdRunner()
+	}
+	baseURL := strings.TrimSpace(opts.BaseURL)
+	if baseURL == "" {
+		baseURL = probeMagpieBaseURL(bin, runner)
 	}
 	return &MagpieProvider{
 		bin:      bin,
@@ -47,6 +51,19 @@ func NewMagpieProvider(opts MagpieOptions) *MagpieProvider {
 		runner:   runner,
 		accounts: append([]string(nil), opts.Accounts...),
 	}
+}
+
+func probeMagpieBaseURL(bin string, runner CmdRunner) string {
+	probeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	res, err := runner.Run(probeCtx, "", nil, bin, "status")
+	if err != nil || res.ExitCode != 0 {
+		return defaultMagpieBaseURL
+	}
+	if match := magpieStatusAddrRe.FindStringSubmatch(res.Stdout); len(match) == 2 {
+		return "http://" + match[1]
+	}
+	return defaultMagpieBaseURL
 }
 
 func (m *MagpieProvider) Name() string    { return "magpie" }
