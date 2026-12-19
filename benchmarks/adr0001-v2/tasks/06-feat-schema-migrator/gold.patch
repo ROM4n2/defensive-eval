@@ -1,0 +1,66 @@
+--- a/store.py
++++ b/store.py
+@@ -89,3 +89,63 @@
+         self._version = snap.version
+         self._records = deepcopy(snap.records)
+         self._indexes = deepcopy(snap.indexes)
++
++    def _run_migration_dry(
++        self, target_version: int
++    ) -> tuple[tuple[tuple[int, int], ...], dict[str, dict[Any, set[str]]] | None, dict[str, dict[str, Any]], list[str]]:
++        if target_version not in self._schemas:
++            raise MigrationError(f"unknown target schema version: v{target_version}")
++        path = self._migrations.find_path(self._version, target_version)
++        steps = tuple((src, dst) for src, dst, _ in path)
++        target_schema = self._schemas[target_version]
++        staged: dict[str, dict[str, Any]] = {}
++        errors: list[str] = []
++        for key in sorted(self._records):
++            doc = deepcopy(self._records[key])
++            try:
++                for _, _, fn in path:
++                    doc = fn(doc)
++            except Exception as exc:
++                errors.append(f"{key}: transform failed: {exc}")
++                continue
++            doc_errors = validate_document(doc, target_schema)
++            if doc_errors:
++                errors.append(f"{key}: " + "; ".join(doc_errors))
++                continue
++            staged[key] = doc
++        rebuilt = build_indexes(staged, target_schema.indexed_fields) if not errors else None
++        return steps, rebuilt, staged, errors
++
++    def plan_migration(self, target_version: int) -> MigrationPlan:
++        steps, _, _, errors = self._run_migration_dry(target_version)
++        return MigrationPlan(
++            from_version=self._version,
++            to_version=target_version,
++            steps=steps,
++            record_count=len(self._records),
++            valid=not errors,
++            errors=tuple(errors),
++        )
++
++    def migrate_to(self, target_version: int) -> MigrationReport:
++        snap = self.snapshot()
++        from_version = self._version
++        try:
++            steps, rebuilt, staged, errors = self._run_migration_dry(target_version)
++            if errors:
++                raise MigrationError("; ".join(errors))
++            assert rebuilt is not None
++            self._records = staged
++            self._indexes = rebuilt
++            self._version = target_version
++        except Exception as exc:
++            self.restore(snap)
++            if isinstance(exc, MigrationError):
++                raise
++            raise MigrationError(str(exc)) from exc
++        return MigrationReport(
++            from_version=from_version,
++            to_version=target_version,
++            steps=steps,
++            migrated_count=len(staged),
++        )

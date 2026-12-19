@@ -27,6 +27,10 @@ tasks:
   - tasks/02-bug-retry-circuit
   - tasks/03-xfile-inventory-reservation
   - tasks/04-xfile-rbac-policy-eval
+  - tasks/05-feat-job-queue-leases
+  - tasks/06-feat-schema-migrator
+  - tasks/07-edge-webhook-verifier
+  - tasks/08-edge-log-compactor
 variants:
   - name: native
     agent: ../adr0001-v1/agents/pi-native.yaml
