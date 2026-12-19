@@ -13,24 +13,39 @@ import (
 // resolveUpstream builds the L1 UpstreamProvider according to eval.yaml's `upstream` switch.
 // Magpie wiring is strictly isolated here and in internal/infra/meter/magpie.go.
 func resolveUpstream(ctx context.Context, cfg EvalConfig, protocol string) (meter.UpstreamProvider, error) {
+	if useMagpieUpstream(ctx, cfg) {
+		return meter.NewMagpieProvider(meter.MagpieOptions{
+			Bin:      cfg.MagpieBin,
+			BaseURL:  strings.TrimSpace(cfg.BaseURL),
+			Accounts: cfg.MagpieAccounts,
+		}), nil
+	}
+	return resolveDirectUpstream(cfg, protocol)
+}
+
+func useMagpieUpstream(ctx context.Context, cfg EvalConfig) bool {
 	mode := strings.TrimSpace(cfg.Upstream)
 	if mode == "" {
 		mode = "auto"
 	}
-	if mode == "magpie" || (mode == "auto" && cfg.BaseURL == "" && cfg.APIKeyEnv == "" && meter.DetectMagpie(ctx, cfg.MagpieBin, nil)) {
-		return meter.NewMagpieProvider(meter.MagpieOptions{
-			Bin:      cfg.MagpieBin,
-			BaseURL:  cfg.BaseURL,
-			Accounts: cfg.MagpieAccounts,
-		}), nil
+	if mode == "magpie" {
+		return true
 	}
+	return mode == "auto" &&
+		strings.TrimSpace(cfg.BaseURL) == "" &&
+		strings.TrimSpace(cfg.APIKeyEnv) == "" &&
+		meter.DetectMagpie(ctx, cfg.MagpieBin, nil)
+}
+
+func resolveDirectUpstream(cfg EvalConfig, protocol string) (meter.UpstreamProvider, error) {
 	baseURL := strings.TrimSpace(cfg.BaseURL)
 	if baseURL == "" {
 		baseURL = defaultBaseURLForProtocol(protocol)
 	}
 	apiKey := ""
-	if strings.TrimSpace(cfg.APIKeyEnv) != "" {
-		apiKey = os.Getenv(strings.TrimSpace(cfg.APIKeyEnv))
+	apiKeyEnv := strings.TrimSpace(cfg.APIKeyEnv)
+	if apiKeyEnv != "" {
+		apiKey = os.Getenv(apiKeyEnv)
 	} else {
 		apiKey = defaultAPIKeyForProtocol(protocol)
 	}
@@ -66,25 +81,14 @@ func defaultAPIKeyForProtocol(protocol string) string {
 }
 
 func resolveVariantUpstreams(ctx context.Context, cfg EvalConfig, variants []engine.VariantSpec) ([]engine.VariantSpec, error) {
-	mode := strings.TrimSpace(cfg.Upstream)
-	if mode == "" {
-		mode = "auto"
-	}
-	useShared := mode == "magpie" ||
-		(mode == "auto" && cfg.BaseURL == "" && cfg.APIKeyEnv == "" && meter.DetectMagpie(ctx, cfg.MagpieBin, nil)) ||
-		strings.TrimSpace(cfg.BaseURL) != "" ||
-		strings.TrimSpace(cfg.APIKeyEnv) != ""
 	out := make([]engine.VariantSpec, len(variants))
 	copy(out, variants)
-	if useShared {
-		proto := ""
-		if len(out) > 0 {
-			proto = out[0].Agent.Protocol
-		}
-		up, err := resolveUpstream(ctx, cfg, proto)
-		if err != nil {
-			return nil, err
-		}
+	if useMagpieUpstream(ctx, cfg) {
+		up := meter.NewMagpieProvider(meter.MagpieOptions{
+			Bin:      cfg.MagpieBin,
+			BaseURL:  strings.TrimSpace(cfg.BaseURL),
+			Accounts: cfg.MagpieAccounts,
+		})
 		for i := range out {
 			out[i].Upstream = up
 		}
@@ -96,7 +100,7 @@ func resolveVariantUpstreams(ctx context.Context, cfg EvalConfig, variants []eng
 		up, ok := byProto[proto]
 		if !ok {
 			var err error
-			up, err = resolveUpstream(ctx, cfg, proto)
+			up, err = resolveDirectUpstream(cfg, proto)
 			if err != nil {
 				return nil, fmt.Errorf("variant %q (%s): %w", out[i].Name, proto, err)
 			}

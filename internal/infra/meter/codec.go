@@ -439,25 +439,41 @@ type anthropicUsagePayload struct {
 	CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
 }
 
-func mergeAnthropicUsageFields(dst *Usage, u *anthropicUsagePayload) (hasInput, hasOutput bool) {
+func mergeAnthropicUsageFields(dst *Usage, u *anthropicUsagePayload) (hasInput, hasOutput, hasNegative bool) {
 	if u == nil {
-		return false, false
+		return false, false, false
 	}
 	if u.InputTokens != nil {
-		dst.InputTokens = *u.InputTokens
+		if *u.InputTokens < 0 {
+			hasNegative = true
+		} else {
+			dst.InputTokens = *u.InputTokens
+		}
 		hasInput = true
 	}
 	if u.OutputTokens != nil {
-		dst.OutputTokens = *u.OutputTokens
+		if *u.OutputTokens < 0 {
+			hasNegative = true
+		} else {
+			dst.OutputTokens = *u.OutputTokens
+		}
 		hasOutput = true
 	}
 	if u.CacheCreationInputTokens != nil {
-		dst.CacheWriteTokens = *u.CacheCreationInputTokens
+		if *u.CacheCreationInputTokens < 0 {
+			hasNegative = true
+		} else {
+			dst.CacheWriteTokens = *u.CacheCreationInputTokens
+		}
 	}
 	if u.CacheReadInputTokens != nil {
-		dst.CacheReadTokens = *u.CacheReadInputTokens
+		if *u.CacheReadInputTokens < 0 {
+			hasNegative = true
+		} else {
+			dst.CacheReadTokens = *u.CacheReadInputTokens
+		}
 	}
-	return hasInput, hasOutput
+	return hasInput, hasOutput, hasNegative
 }
 
 func parseAnthropicJSON(body []byte) ParsedResponse {
@@ -470,8 +486,12 @@ func parseAnthropicJSON(body []byte) ParsedResponse {
 		return ParsedResponse{}
 	}
 	var u Usage
-	hasIn, hasOut := mergeAnthropicUsageFields(&u, resp.Usage)
-	u.Complete = hasIn && hasOut && usageSane(u)
+	hasIn, hasOut, hasNeg := mergeAnthropicUsageFields(&u, resp.Usage)
+	if hasNeg || !usageSane(u) {
+		u = Usage{}
+	} else {
+		u.Complete = hasIn && hasOut
+	}
 	return ParsedResponse{
 		UpstreamID: strings.TrimSpace(resp.ID),
 		Model:      strings.TrimSpace(resp.Model),
@@ -514,19 +534,29 @@ func parseAnthropicSSE(body []byte) ParsedResponse {
 			if ev.Message.Model != "" {
 				out.Model = strings.TrimSpace(ev.Message.Model)
 			}
-			hasIn, _ := mergeAnthropicUsageFields(&out.Usage, ev.Message.Usage)
+			hasIn, _, hasNeg := mergeAnthropicUsageFields(&out.Usage, ev.Message.Usage)
+			if hasNeg {
+				sawError = true
+			}
 			if ev.Type == "message_start" && hasIn {
 				sawStartInput = true
 			}
 		}
 		if ev.Usage != nil {
-			_, hasOut := mergeAnthropicUsageFields(&out.Usage, ev.Usage)
+			_, hasOut, hasNeg := mergeAnthropicUsageFields(&out.Usage, ev.Usage)
+			if hasNeg {
+				sawError = true
+			}
 			if ev.Type == "message_delta" && hasOut {
 				sawDeltaOutput = true
 			}
 		}
 	})
-	out.Usage.Complete = ok && !sawError && sawStartInput && sawDeltaOutput && sawStop && usageSane(out.Usage)
+	if sawError || !usageSane(out.Usage) {
+		out.Usage = Usage{}
+		return out
+	}
+	out.Usage.Complete = ok && sawStartInput && sawDeltaOutput && sawStop
 	return out
 }
 

@@ -625,7 +625,7 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 			tr.DurationMS = max(int64(1), time.Since(started).Milliseconds())
 			return tr, nil
 		}
-		if parentCtx.Err() != nil || errors.Is(aErr, context.Canceled) {
+		if parentCtx.Err() != nil {
 			tr.Status = StatusCancelled
 			tr.FailureReason = "run cancelled"
 			tr.DurationMS = max(int64(1), time.Since(started).Milliseconds())
@@ -698,7 +698,7 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 		}
 		return tr, Permanent(runErr)
 	}
-	if agentRes.ExitCode < 0 || agentRes.ExitCode == 125 {
+	if agentRes.ExitCode < 0 || agentRes.ExitCode == 125 || (runErr != nil && agentRes.ExitCode == 0) {
 		tr.Status = StatusInfraError
 		if runErr != nil {
 			tr.FailureReason = runErr.Error()

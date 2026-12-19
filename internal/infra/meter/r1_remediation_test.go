@@ -196,6 +196,46 @@ func TestNegativeAndOverflowTokensMarkUsageIncomplete(t *testing.T) {
 	}
 }
 
+func TestAnthropicNegativeTokensZeroUsageAndLatchSSE(t *testing.T) {
+	c := AnthropicMessagesCodec{}
+
+	// JSON negative fields (input, output, cache_read, cache_creation) must zero all usage counts.
+	jsonCases := []string{
+		`{"id":"m1","model":"claude","usage":{"input_tokens":-5,"output_tokens":10,"cache_read_input_tokens":3}}`,
+		`{"id":"m1","model":"claude","usage":{"input_tokens":5,"output_tokens":-10}}`,
+		`{"id":"m1","model":"claude","usage":{"input_tokens":5,"output_tokens":10,"cache_read_input_tokens":-1}}`,
+		`{"id":"m1","model":"claude","usage":{"input_tokens":5,"output_tokens":10,"cache_creation_input_tokens":-2}}`,
+		`{"id":"m1","model":"claude","usage":{"input_tokens":9223372036854775807,"output_tokens":1}}`,
+	}
+	for _, body := range jsonCases {
+		got := c.ParseResponse("application/json", []byte(body))
+		if got.Usage != (Usage{}) {
+			t.Errorf("JSON %s: got Usage=%+v, want zero Usage{}", body, got.Usage)
+		}
+	}
+
+	// SSE negative chunk later overwritten by valid positive chunk must still latch error and return zero Usage{}.
+	sseNegThenValid := "" +
+		"event: message_start\n" + sseData(`{"type":"message_start","message":{"id":"m1","model":"claude","usage":{"input_tokens":-7,"output_tokens":1}}}`) +
+		"event: message_start\n" + sseData(`{"type":"message_start","message":{"id":"m1","model":"claude","usage":{"input_tokens":10,"output_tokens":1}}}`) +
+		"event: message_delta\n" + sseData(`{"type":"message_delta","usage":{"output_tokens":5}}`) +
+		"event: message_stop\n" + sseData(`{"type":"message_stop"}`)
+	got := c.ParseResponse("text/event-stream", []byte(sseNegThenValid))
+	if got.Usage != (Usage{}) {
+		t.Fatalf("SSE negative-then-valid: got Usage=%+v, want zero Usage{}", got.Usage)
+	}
+
+	// SSE negative cache_read in delta must zero all usage counts.
+	sseNegDelta := "" +
+		"event: message_start\n" + sseData(`{"type":"message_start","message":{"id":"m1","model":"claude","usage":{"input_tokens":10,"output_tokens":1}}}`) +
+		"event: message_delta\n" + sseData(`{"type":"message_delta","usage":{"output_tokens":5,"cache_read_input_tokens":-1}}`) +
+		"event: message_stop\n" + sseData(`{"type":"message_stop"}`)
+	got2 := c.ParseResponse("text/event-stream", []byte(sseNegDelta))
+	if got2.Usage != (Usage{}) {
+		t.Fatalf("SSE negative cache_read: got Usage=%+v, want zero Usage{}", got2.Usage)
+	}
+}
+
 func TestParseDecimalUSDToNanoRejectsBareDot(t *testing.T) {
 	for _, s := range []string{".", "$.", " $ . "} {
 		if n, err := ParseDecimalUSDToNano(s); err == nil {

@@ -326,6 +326,7 @@ func (d *DockerRunner) Run(ctx context.Context, spec ContainerSpec) (ContainerRe
 	var res ContainerResult
 	var runErr error
 	if setupErr != nil {
+		res = ContainerResult{ContainerName: spec.Name, ExitCode: -1}
 		runErr = setupErr
 	} else {
 		res, runErr = d.runAgent(ctx, spec, args)
@@ -351,7 +352,8 @@ func (d *DockerRunner) setupRelay(ctx context.Context, spec ContainerSpec, netNa
 		"create", "--name", relay,
 		"--network=" + netName, "--network-alias=" + ProxyRelayAlias,
 		"--cap-drop=ALL", "--security-opt=no-new-privileges",
-		"--memory=64m", "--pids-limit=64",
+		"--memory=128m", "--pids-limit=64",
+		"--entrypoint=sh",
 	}
 	if spec.ProxyTargetHost == "host.docker.internal" {
 		create = append(create, "--add-host=host.docker.internal:host-gateway")
@@ -362,7 +364,7 @@ func (d *DockerRunner) setupRelay(ctx context.Context, spec ContainerSpec, netNa
 		"-e", fmt.Sprintf("DFS_RELAY_LISTEN_PORT=%d", ProxyRelayPort),
 		"-e", "DFS_RELAY_PY="+relayPython,
 		"-e", "DFS_RELAY_JS="+relayNode,
-		spec.Image, "sh", "-c", relayLauncher,
+		spec.Image, "-c", relayLauncher,
 	)
 	if err := step("create relay", create...); err != nil {
 		return err
@@ -371,7 +373,63 @@ func (d *DockerRunner) setupRelay(ctx context.Context, spec ContainerSpec, netNa
 	if err := step("network connect", "network", "connect", "bridge", relay); err != nil {
 		return err
 	}
-	return step("start relay", "start", relay)
+	if err := step("start relay", "start", relay); err != nil {
+		return err
+	}
+	return d.waitRelayReady(ctx, relay)
+}
+
+const (
+	relayReadyTimeout  = 5 * time.Second
+	relayReadyInterval = 100 * time.Millisecond
+)
+
+func relayReadyProbe(port int) string {
+	return fmt.Sprintf(
+		`if command -v python3 >/dev/null 2>&1; then python3 -c 'import socket; s=socket.create_connection(("127.0.0.1",%d),1); s.close()'; `+
+			`elif command -v node >/dev/null 2>&1; then node -e 'const s=require("net").connect(%d,"127.0.0.1");s.setTimeout(1000,()=>{s.destroy();process.exit(1)});s.on("connect",()=>{s.destroy();process.exit(0)});s.on("error",()=>process.exit(1))'; `+
+			`else echo "dfs relay: neither python3 nor node in image" >&2; exit 127; fi`,
+		port, port,
+	)
+}
+
+func (d *DockerRunner) waitRelayReady(ctx context.Context, relay string) error {
+	deadline := time.Now().Add(relayReadyTimeout)
+	probeCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	probe := relayReadyProbe(ProxyRelayPort)
+	var lastErr error
+	for {
+		res, err := d.runner.Run(probeCtx, "", nil, d.bin, "exec", relay, "sh", "-c", probe)
+		if err == nil && res.ExitCode == 0 {
+			return nil
+		}
+		lastErr = err
+		if lastErr == nil {
+			lastErr = fmt.Errorf("exit %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+		}
+		// Fail fast if the relay container exited before opening the listener.
+		if iRes, iErr := d.runner.Run(probeCtx, "", nil, d.bin, "inspect", "--format", "{{.State.Running}}:{{.State.ExitCode}}", relay); iErr == nil {
+			state := strings.TrimSpace(iRes.Stdout)
+			if state == "false" || strings.HasPrefix(state, "false:") {
+				return fmt.Errorf("docker relay %s exited before ready (%s): %v", relay, state, lastErr)
+			}
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("docker relay %s readiness canceled: %w", relay, ctx.Err())
+		}
+		if probeCtx.Err() != nil || time.Now().After(deadline) {
+			return fmt.Errorf("docker relay %s readiness timed out after %s: %v", relay, relayReadyTimeout, lastErr)
+		}
+		select {
+		case <-probeCtx.Done():
+			if ctx.Err() != nil {
+				return fmt.Errorf("docker relay %s readiness canceled: %w", relay, ctx.Err())
+			}
+			return fmt.Errorf("docker relay %s readiness timed out after %s: %v", relay, relayReadyTimeout, lastErr)
+		case <-time.After(relayReadyInterval):
+		}
+	}
 }
 
 // runAgent executes one container and force-removes it with a detached context.
@@ -415,7 +473,7 @@ func (d *DockerRunner) forceRemove(name string) error {
 	defer cancel()
 
 	_, rmErr := d.runner.Run(cleanCtx, "", nil, d.bin, "rm", "-f", name)
-	psRes, psErr := d.runner.Run(cleanCtx, "", nil, d.bin, "ps", "-aq", "--filter", "name=^/"+name+"$")
+	psRes, psErr := d.runner.Run(cleanCtx, "", nil, d.bin, "ps", "-aq", "--filter", "name=^/"+regexp.QuoteMeta(name)+"$")
 	if psErr != nil {
 		return fmt.Errorf("%w: docker ps verify %s: %w", ErrCleanupFailed, name, errors.Join(rmErr, psErr))
 	}
@@ -431,7 +489,7 @@ func (d *DockerRunner) removeNetwork(name string) error {
 	defer cancel()
 
 	_, rmErr := d.runner.Run(cleanCtx, "", nil, d.bin, "network", "rm", name)
-	lsRes, lsErr := d.runner.Run(cleanCtx, "", nil, d.bin, "network", "ls", "-q", "--filter", "name=^"+name+"$")
+	lsRes, lsErr := d.runner.Run(cleanCtx, "", nil, d.bin, "network", "ls", "-q", "--filter", "name=^"+regexp.QuoteMeta(name)+"$")
 	if lsErr != nil {
 		return fmt.Errorf("%w: docker network ls verify %s: %w", ErrCleanupFailed, name, errors.Join(rmErr, lsErr))
 	}
@@ -450,27 +508,38 @@ H = os.environ["DFS_RELAY_TARGET_HOST"]
 P = int(os.environ["DFS_RELAY_TARGET_PORT"])
 L = int(os.environ["DFS_RELAY_LISTEN_PORT"])
 async def pipe(r, w):
+    eof = False
     try:
         while True:
             d = await r.read(65536)
             if not d:
+                eof = True
                 break
             w.write(d)
             await w.drain()
+        if eof and w.can_write_eof():
+            w.write_eof()
     except Exception:
         pass
-    finally:
+    if not eof:
         try:
             w.close()
         except Exception:
             pass
 async def handle(r, w):
+    uw = None
     try:
         ur, uw = await asyncio.open_connection(H, P)
+        await asyncio.gather(pipe(r, uw), pipe(ur, w))
     except Exception:
-        w.close()
-        return
-    await asyncio.gather(pipe(r, uw), pipe(ur, w))
+        pass
+    finally:
+        for s in (uw, w):
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
 async def main():
     s = await asyncio.start_server(handle, "0.0.0.0", L)
     async with s:
@@ -480,10 +549,10 @@ asyncio.run(main())
 
 const relayNode = `const net = require("net");
 const H = process.env.DFS_RELAY_TARGET_HOST, P = +process.env.DFS_RELAY_TARGET_PORT, L = +process.env.DFS_RELAY_LISTEN_PORT;
-net.createServer((c) => {
-  const u = net.connect(P, H);
+net.createServer({allowHalfOpen: true}, (c) => {
+  const u = net.connect({port: P, host: H, allowHalfOpen: true});
   const x = () => { c.destroy(); u.destroy(); };
-  c.on("error", x); u.on("error", x); c.on("close", x); u.on("close", x);
+  c.on("error", x); u.on("error", x);
   c.pipe(u); u.pipe(c);
 }).listen(L, "0.0.0.0");
 `

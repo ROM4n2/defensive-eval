@@ -1,13 +1,20 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -71,12 +78,13 @@ func TestProxyOnlyBuildsInternalNetworkRelayAndDetachedCleanup(t *testing.T) {
 		})
 		iConn := idx(func(c recordedCall) bool { return argsHave(c.args, "network", "connect", "bridge", relay) })
 		iStart := idx(func(c recordedCall) bool { return argsHave(c.args, "start", relay) })
+		iExec := idx(func(c recordedCall) bool { return argsHave(c.args, "exec", relay) })
 		iRun := idx(func(c recordedCall) bool { return len(c.args) > 0 && c.args[0] == "run" })
 		iRmAgent := idx(func(c recordedCall) bool { return argsHave(c.args, "rm", "-f", agent) })
 		iRmRelay := idx(func(c recordedCall) bool { return argsHave(c.args, "rm", "-f", relay) })
 		iNetRm := idx(func(c recordedCall) bool { return argsHave(c.args, "network", "rm", net) })
 		iNetLs := idx(func(c recordedCall) bool { return argsHave(c.args, "network", "ls") })
-		order := []int{iNet, iCreate, iConn, iStart, iRun, iRmAgent, iRmRelay, iNetRm, iNetLs}
+		order := []int{iNet, iCreate, iConn, iStart, iExec, iRun, iRmAgent, iRmRelay, iNetRm, iNetLs}
 		for i, v := range order {
 			if v < 0 || (i > 0 && v <= order[i-1]) {
 				t.Fatalf("%s: wrong/missing docker call order %v; calls=%+v", mode, order, fr.calls)
@@ -86,9 +94,10 @@ func TestProxyOnlyBuildsInternalNetworkRelayAndDetachedCleanup(t *testing.T) {
 		rc := fr.calls[iCreate].args
 		for _, want := range [][]string{
 			{"--network=" + net}, {"--network-alias=" + ProxyRelayAlias},
+			{"--entrypoint=sh"}, {"--memory=128m"},
 			{"--add-host=host.docker.internal:host-gateway"}, {"--cap-drop=ALL"},
 			{"-e", "DFS_RELAY_TARGET_HOST=host.docker.internal"}, {"-e", "DFS_RELAY_TARGET_PORT=54321"},
-			{"-e", "DFS_RELAY_LISTEN_PORT=18080"}, {"python:3.12-slim"},
+			{"-e", "DFS_RELAY_LISTEN_PORT=18080"}, {"python:3.12-slim", "-c", relayLauncher},
 		} {
 			if !argsHave(rc, want...) {
 				t.Fatalf("%s: relay create missing %v: %v", mode, want, rc)
@@ -357,4 +366,280 @@ func TestApplyPatchRejectsParentSymlinkEscapeAndBinary(t *testing.T) {
 	if _, err := DiffPatch(base, work); !errors.Is(err, ErrPatchFailed) {
 		t.Fatalf("DiffPatch of NUL file: err=%v, want ErrPatchFailed", err)
 	}
+}
+
+// ---------- Round-2 Red Card regressions: relay failure, readiness, filter escaping, half-close ----------
+
+func TestSetupRelayFailureReturnsNegativeExitAndTearsDown(t *testing.T) {
+	spec := proxyOnlySpec()
+	netName, relay := proxyNetworkName(spec.Name), proxyRelayName(spec.Name)
+
+	// 1. Setup failure (network connect fails) -> ExitCode -1, ContainerName set, teardown executed.
+	fr := &fakeCmdRunner{}
+	fr.fn = func(_ context.Context, _ string, args []string) (CmdResult, error) {
+		if argsHave(args, "network", "connect", "bridge", relay) {
+			return CmdResult{ExitCode: 1, Stderr: "connect boom"}, errors.New("exit status 1")
+		}
+		return CmdResult{}, nil
+	}
+	res, err := NewDockerRunner("docker", fr, time.Second).Run(t.Context(), spec)
+	if err == nil || res.ExitCode != -1 || res.ContainerName != spec.Name {
+		t.Fatalf("setupRelay fail: res=%+v err=%v, want ExitCode=-1 ContainerName=%q err!=nil", res, err, spec.Name)
+	}
+	sawRmRelay, sawRmNet := false, false
+	for _, c := range fr.calls {
+		if argsHave(c.args, "rm", "-f", relay) {
+			sawRmRelay = true
+		}
+		if argsHave(c.args, "network", "rm", netName) {
+			sawRmNet = true
+		}
+	}
+	if !sawRmRelay || !sawRmNet {
+		t.Fatalf("setupRelay failure did not tear down relay/network: rmRelay=%v rmNet=%v", sawRmRelay, sawRmNet)
+	}
+
+	// 2. Readiness failure (relay exited immediately with 127) -> fails fast, ExitCode -1, teardown executed.
+	fr2 := &fakeCmdRunner{}
+	execCalls := 0
+	fr2.fn = func(_ context.Context, _ string, args []string) (CmdResult, error) {
+		if argsHave(args, "exec", relay) {
+			execCalls++
+			return CmdResult{ExitCode: 1, Stderr: "container not running"}, errors.New("exit status 1")
+		}
+		if argsHave(args, "inspect") {
+			return CmdResult{Stdout: "false:127\n"}, nil
+		}
+		return CmdResult{}, nil
+	}
+	res2, err2 := NewDockerRunner("docker", fr2, time.Second).Run(t.Context(), spec)
+	if err2 == nil || res2.ExitCode != -1 || res2.ContainerName != spec.Name {
+		t.Fatalf("readiness fail: res=%+v err=%v, want ExitCode=-1 ContainerName=%q err!=nil", res2, err2, spec.Name)
+	}
+	if execCalls != 1 {
+		t.Fatalf("readiness exit should fail fast on first probe, got %d exec calls", execCalls)
+	}
+	sawRmRelay2, sawRmNet2, sawRun2 := false, false, false
+	for _, c := range fr2.calls {
+		if len(c.args) > 0 && c.args[0] == "run" {
+			sawRun2 = true
+		}
+		if argsHave(c.args, "rm", "-f", relay) {
+			sawRmRelay2 = true
+		}
+		if argsHave(c.args, "network", "rm", netName) {
+			sawRmNet2 = true
+		}
+	}
+	if sawRun2 || !sawRmRelay2 || !sawRmNet2 {
+		t.Fatalf("readiness fail: sawRun=%v rmRelay=%v rmNet=%v (want false, true, true)", sawRun2, sawRmRelay2, sawRmNet2)
+	}
+}
+
+func TestDockerFilterEscapesDotsInContainerAndNetworkNames(t *testing.T) {
+	spec := proxyOnlySpec()
+	spec.Name = "dfs.agent.1"
+	netName, relay := proxyNetworkName(spec.Name), proxyRelayName(spec.Name)
+
+	fr := &fakeCmdRunner{}
+	_, err := NewDockerRunner("docker", fr, time.Second).Run(t.Context(), spec)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	wantPS := `name=^/dfs\.agent\.1-relay$`
+	wantLS := `name=^dfs-net-dfs\.agent\.1$`
+	_ = netName
+	_ = relay
+	sawPS, sawLS := false, false
+	for _, c := range fr.calls {
+		if argsHave(c.args, "ps", "-aq", "--filter", wantPS) {
+			sawPS = true
+		}
+		if argsHave(c.args, "network", "ls", "-q", "--filter", wantLS) {
+			sawLS = true
+		}
+	}
+	if !sawPS || !sawLS {
+		t.Fatalf("docker filters not regexp-escaped: sawPS=%v (%s) sawLS=%v (%s); calls=%+v", sawPS, wantPS, sawLS, wantLS, fr.calls)
+	}
+}
+
+func TestRelayLiveTCPHalfCloseAndConnectionClose(t *testing.T) {
+	py := findPythonBinary(t)
+	runRelaySmoke(t, "python", py, []string{"-c", relayPython})
+	if node, err := exec.LookPath("node"); err == nil {
+		runRelaySmoke(t, "node", node, []string{"-e", relayNode})
+	}
+}
+
+func findPythonBinary(t *testing.T) string {
+	t.Helper()
+	for _, name := range []string{"python3", "python"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	if uv, err := exec.LookPath("uv"); err == nil {
+		out, err := exec.Command(uv, "python", "find").Output()
+		if err == nil {
+			if p := strings.TrimSpace(string(out)); p != "" {
+				return p
+			}
+		}
+	}
+	t.Fatalf("no python interpreter found on PATH or via uv python find")
+	return ""
+}
+
+func freeLocalPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func runRelaySmoke(t *testing.T, label, bin string, args []string) {
+	t.Helper()
+	t.Run(label, func(t *testing.T) {
+		payload := bytes.Repeat([]byte("0123456789abcdef"), 16*1024) // 256 KiB
+
+		// 1. Half-close upstream server: reads until client EOF, then responds with full payload and closes.
+		halfLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer halfLn.Close()
+		reqCh := make(chan []byte, 1)
+		go func() {
+			for {
+				conn, err := halfLn.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					got, _ := io.ReadAll(c)
+					if len(got) == 0 {
+						return // ignore readiness probe connect+close
+					}
+					reqCh <- got
+					_, _ = c.Write(payload)
+				}(conn)
+			}
+		}()
+
+		relayPort := freeLocalPort(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Env = append(os.Environ(),
+			"DFS_RELAY_TARGET_HOST=127.0.0.1",
+			"DFS_RELAY_TARGET_PORT="+strconv.Itoa(halfLn.Addr().(*net.TCPAddr).Port),
+			"DFS_RELAY_LISTEN_PORT="+strconv.Itoa(relayPort),
+		)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start %s relay: %v", label, err)
+		}
+		t.Cleanup(func() {
+			cancel()
+			_ = cmd.Wait()
+		})
+
+		relayAddr := fmt.Sprintf("127.0.0.1:%d", relayPort)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			c, err := net.DialTimeout("tcp", relayAddr, 100*time.Millisecond)
+			if err == nil {
+				_ = c.Close()
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s relay never listened on %s: %s", label, relayAddr, stderr.String())
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+
+		conn, err := net.DialTimeout("tcp", relayAddr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial relay: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := conn.Write([]byte("half-close-request")); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+		resp, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatalf("read response after half-close: %v (stderr=%s)", err, stderr.String())
+		}
+		if gotReq := <-reqCh; string(gotReq) != "half-close-request" {
+			t.Fatalf("upstream got req %q, want half-close-request", gotReq)
+		}
+		if !bytes.Equal(resp, payload) {
+			t.Fatalf("half-close response truncated/corrupted: got %d bytes, want %d bytes", len(resp), len(payload))
+		}
+
+		// 2. HTTP Connection: close integrity through a fresh relay pointing at httptest.Server.
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		}))
+		defer httpSrv.Close()
+		_, httpPortStr, _ := net.SplitHostPort(strings.TrimPrefix(httpSrv.URL, "http://"))
+		httpRelayPort := freeLocalPort(t)
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		defer cancel2()
+		cmd2 := exec.CommandContext(ctx2, bin, args...)
+		cmd2.Env = append(os.Environ(),
+			"DFS_RELAY_TARGET_HOST=127.0.0.1",
+			"DFS_RELAY_TARGET_PORT="+httpPortStr,
+			"DFS_RELAY_LISTEN_PORT="+strconv.Itoa(httpRelayPort),
+		)
+		var stderr2 bytes.Buffer
+		cmd2.Stderr = &stderr2
+		if err := cmd2.Start(); err != nil {
+			t.Fatalf("start %s http relay: %v", label, err)
+		}
+		t.Cleanup(func() {
+			cancel2()
+			_ = cmd2.Wait()
+		})
+		httpRelayAddr := fmt.Sprintf("127.0.0.1:%d", httpRelayPort)
+		deadline = time.Now().Add(5 * time.Second)
+		for {
+			c, err := net.DialTimeout("tcp", httpRelayAddr, 100*time.Millisecond)
+			if err == nil {
+				_ = c.Close()
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s http relay never listened on %s: %s", label, httpRelayAddr, stderr2.String())
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		hc := &http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		}
+		req, _ := http.NewRequest(http.MethodGet, "http://"+httpRelayAddr+"/big", nil)
+		req.Close = true
+		hResp, err := hc.Do(req)
+		if err != nil {
+			t.Fatalf("HTTP Connection:close through %s relay failed: %v (stderr=%s)", label, err, stderr2.String())
+		}
+		defer hResp.Body.Close()
+		body, err := io.ReadAll(hResp.Body)
+		if err != nil || hResp.StatusCode != http.StatusOK || !bytes.Equal(body, payload) {
+			t.Fatalf("HTTP Connection:close integrity failed: status=%d len=%d want=%d err=%v", hResp.StatusCode, len(body), len(payload), err)
+		}
+	})
 }

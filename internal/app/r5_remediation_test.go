@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -183,6 +186,29 @@ func TestMultiProtocolDirectWiringAndLoadAgentPrecedence(t *testing.T) {
 	if resolved[1].Upstream.BaseURL() != "https://api.openai.com" {
 		t.Fatalf("codex upstream = %q, want openai", resolved[1].Upstream.BaseURL())
 	}
+
+	// Mixed-protocol direct config with api_key_env!="" must still route each variant to its own protocol host.
+	t.Setenv("CUSTOM_DIRECT_KEY", "sk-custom-shared-env")
+	cfgAPI := EvalConfig{
+		BaseDir:   dir,
+		Upstream:  "direct",
+		APIKeyEnv: "  CUSTOM_DIRECT_KEY  ",
+		Variants: []VariantConfig{
+			{Name: "cc", Agent: "claude-code"},
+			{Name: "cx", Agent: "codex"},
+		},
+	}
+	vAPI, _, err := loadVariants(cfgAPI)
+	if err != nil {
+		t.Fatalf("loadVariants(api_key_env): %v", err)
+	}
+	rAPI, err := resolveVariantUpstreams(context.Background(), cfgAPI, vAPI)
+	if err != nil {
+		t.Fatalf("resolveVariantUpstreams(api_key_env): %v", err)
+	}
+	if rAPI[0].Upstream.BaseURL() != "https://api.anthropic.com" || rAPI[1].Upstream.BaseURL() != "https://api.openai.com" {
+		t.Fatalf("mixed-protocol with api_key_env misrouted: cc=%q cx=%q", rAPI[0].Upstream.BaseURL(), rAPI[1].Upstream.BaseURL())
+	}
 }
 
 func TestLoadEvalConfigRejectsNegativeAndDuplicates(t *testing.T) {
@@ -242,6 +268,53 @@ func TestCmdRunOutputsFailureMessageAndUnknownCostTrials(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "boom-detail-reason") {
 		t.Fatalf("human trial_done output missing failure message: %s", stderr.String())
+	}
+
+	// Verify unknown_cost_trials > 0 in both --json and human output when an HTTP 200 call has unpriced/missing cost.
+	unkDir := t.TempDir()
+	unkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"u1","model":"unpriced-model","usage":{}}`)
+	}))
+	defer unkSrv.Close()
+	unkDeps := Deps{
+		Sandbox:  &stubSandbox{},
+		Upstream: meter.NewDirectUpstream("direct", unkSrv.URL, "sk-test"),
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	}
+	if code := Run([]string{"init", unkDir}, unkDeps); code != 0 {
+		t.Fatalf("init unkDir failed: %s", stderr.String())
+	}
+	unkEval := filepath.Join(unkDir, "eval.yaml")
+	rawEval, err := os.ReadFile(unkEval)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unkEval, append(rawEval, []byte("\nallow_unpriced: true\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"run", unkEval, "--json"}, unkDeps); code != 0 {
+		t.Fatalf("run unkEval --json failed: %s", stderr.String())
+	}
+	var unkOut struct {
+		UnknownCostTrials int `json:"unknown_cost_trials"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &unkOut); err != nil {
+		t.Fatalf("invalid json: %v (%s)", err, stdout.String())
+	}
+	if unkOut.UnknownCostTrials <= 0 {
+		t.Fatalf("json unknown_cost_trials = %d, want > 0 (%s)", unkOut.UnknownCostTrials, stdout.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"run", unkEval}, unkDeps); code != 0 {
+		t.Fatalf("run unkEval human failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "unknown cost trials: 1") {
+		t.Fatalf("human output missing unknown cost trials count: %q", stdout.String())
 	}
 }
 

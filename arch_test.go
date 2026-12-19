@@ -1,7 +1,7 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -143,9 +143,9 @@ func TestThreeLayerArchitectureAndCompliance(t *testing.T) {
 	if violations := checkArchitecture("."); len(violations) > 0 {
 		t.Fatalf("ADR-0005 architecture violations:\n- %s", strings.Join(violations, "\n- "))
 	}
-	lines := countLines("main.go")
-	if lines >= 50 {
-		t.Fatalf("main.go must stay < 50 lines, got %d", lines)
+	lines, err := countLines("main.go")
+	if err != nil || lines <= 0 || lines >= 50 {
+		t.Fatalf("main.go must be 1..49 lines, got %d (err=%v)", lines, err)
 	}
 }
 
@@ -170,21 +170,19 @@ func matchesForbiddenLegacy(slash, legacy string) bool {
 	return stem == legacy
 }
 
-func countLines(path string) int {
-	f, err := os.Open(path)
+func countLines(path string) (int, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return -1
+		return 0, err
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	n := 0
-	for sc.Scan() {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	n := bytes.Count(data, []byte{'\n'})
+	if data[len(data)-1] != '\n' {
 		n++
 	}
-	if sc.Err() != nil {
-		return -1
-	}
-	return n
+	return n, nil
 }
 
 func TestArchitectureGuardCatchesSyntheticViolations(t *testing.T) {
@@ -245,7 +243,19 @@ func TestArchitectureGuardCatchesSyntheticViolations(t *testing.T) {
 	tmp7 := t.TempDir()
 	lines50 := strings.Repeat("// line\n", 49) + "// line50"
 	write(tmp7, "main.go", lines50)
-	if n := countLines(filepath.Join(tmp7, "main.go")); n != 50 {
-		t.Fatalf("countLines(50 lines, no trailing newline) = %d, want 50", n)
+	if n, err := countLines(filepath.Join(tmp7, "main.go")); err != nil || n != 50 {
+		t.Fatalf("countLines(50 lines, no trailing newline) = %d, %v; want 50, nil", n, err)
+	}
+
+	// 8. Missing file must return an error.
+	if n, err := countLines(filepath.Join(tmp7, "does-not-exist.go")); err == nil {
+		t.Fatalf("countLines(missing) = %d, nil; want error", n)
+	}
+
+	// 9. Single line > 64 KiB must succeed without bufio.Scanner token limit failure.
+	longLine := "// " + strings.Repeat("x", 128*1024)
+	write(tmp7, "long.go", longLine)
+	if n, err := countLines(filepath.Join(tmp7, "long.go")); err != nil || n != 1 {
+		t.Fatalf("countLines(>64KiB single line) = %d, %v; want 1, nil", n, err)
 	}
 }

@@ -351,6 +351,55 @@ func TestEnvAuditInvalidKeysRejectedUpFrontAndNoRetry(t *testing.T) {
 	if rep3.Trials[0].Status != StatusCancelled || sb3.agentCalls != 0 {
 		t.Fatalf("audit cancel: status=%q agentCalls=%d", rep3.Trials[0].Status, sb3.agentCalls)
 	}
+
+	// Setup/runner error with ExitCode 0 must still be classified as StatusInfraError (not StatusFailed).
+	sb4 := &fakeSandbox{agentFn: func(_ context.Context, s sandbox.ContainerSpec) (sandbox.ContainerResult, error) {
+		return sandbox.ContainerResult{ContainerName: s.Name, ExitCode: 0}, errors.New("docker relay setup failed")
+	}}
+	spec4 := r4Spec(t, r4Tasks(t, 1), meter.NewDirectUpstream("d", up.URL, "k"))
+	rep4, _ := NewRunner(r4Store(t), sb4).Run(t.Context(), spec4, nil)
+	if rep4.Trials[0].Status != StatusInfraError {
+		t.Fatalf("runErr!=nil with ExitCode=0: status=%q, want %q", rep4.Trials[0].Status, StatusInfraError)
+	}
+
+	// Budget-stopped EnvAudit (aErr=context.Canceled while parentCtx alive) must be StatusBudgetExceeded, not StatusCancelled.
+	upB := r4Upstream(t, nil)
+	specB := r4Spec(t, r4Tasks(t, 2), meter.NewDirectUpstream("d", upB.URL, "k"))
+	specB.Jobs = 2
+	specB.MaxTotalNanoUSD = 500_000 // trial 1 spends 1M -> cancels budgetCtx while trial 2 waits in auditFn
+	specB.Variants[0].EnvAudit = EnvAuditRule{ForbiddenPaths: []string{"/root/.dfs"}}
+	trial2InAudit := make(chan struct{})
+	var auditSeq, auditCancelHits atomic.Int64
+	sbB := &fakeSandbox{
+		auditFn: func(ctx context.Context, s sandbox.ContainerSpec) (sandbox.ContainerResult, error) {
+			if auditSeq.Add(1) == 2 {
+				close(trial2InAudit)
+				<-ctx.Done()
+				if ctx.Err() != nil {
+					auditCancelHits.Add(1)
+				}
+				return sandbox.ContainerResult{ContainerName: s.Name, ExitCode: -1}, context.Canceled
+			}
+			return sandbox.ContainerResult{ContainerName: s.Name, ExitCode: 0}, nil
+		},
+		agentFn: func(_ context.Context, s sandbox.ContainerSpec) (sandbox.ContainerResult, error) {
+			<-trial2InAudit
+			callProxy(s)
+			return sandbox.ContainerResult{ContainerName: s.Name}, nil
+		},
+	}
+	repB, _ := NewRunner(r4Store(t), sbB).Run(t.Context(), specB, nil)
+	if auditCancelHits.Load() != 1 {
+		t.Fatalf("budget-stopped audit: auditCancelHits=%d, want 1", auditCancelHits.Load())
+	}
+	if len(repB.Trials) != 2 {
+		t.Fatalf("budget-stopped audit: got %d trials, want 2: %+v", len(repB.Trials), repB.Trials)
+	}
+	for _, tr := range repB.Trials {
+		if tr.Status != StatusBudgetExceeded {
+			t.Fatalf("budget-stopped audit: trial %s status=%q, want %q", tr.TaskID, tr.Status, StatusBudgetExceeded)
+		}
+	}
 }
 
 // ---------- retry accounting ----------

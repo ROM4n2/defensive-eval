@@ -30,8 +30,8 @@ func validDigest(d string) bool {
 
 // PutBlob persists data immutably under its SHA-256 hex digest using temp + fsync + hard link.
 func (s *Store) PutBlob(data []byte) (string, error) {
-	if s.owner == nil {
-		return "", errors.New("read-only store")
+	if err := s.requireWriter(); err != nil {
+		return "", err
 	}
 	blobsDir := filepath.Join(s.root, "blobs")
 	if err := os.MkdirAll(blobsDir, 0o700); err != nil {

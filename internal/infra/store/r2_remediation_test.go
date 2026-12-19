@@ -155,8 +155,8 @@ func TestOpenReadOnlyReadsRejectsWritesAndInvalidDigests(t *testing.T) {
 			t.Errorf("%s on read-only store: err=%v, want ErrReadOnly", name, err)
 		}
 	}
-	if _, err := ro.PutBlob([]byte("x")); err == nil {
-		t.Error("PutBlob on read-only store succeeded")
+	if _, err := ro.PutBlob([]byte("x")); !errors.Is(err, ErrReadOnly) {
+		t.Errorf("PutBlob on read-only store: err=%v, want ErrReadOnly", err)
 	}
 
 	for _, bad := range []string{"../../etc/passwd", "..", "", "ZZ", digest + "00", "../" + digest} {
