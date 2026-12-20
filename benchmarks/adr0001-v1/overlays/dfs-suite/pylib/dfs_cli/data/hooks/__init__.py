@@ -1,1 +1,0 @@
-"""Packaged hook shim templates."""

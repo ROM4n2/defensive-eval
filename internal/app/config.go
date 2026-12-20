@@ -61,12 +61,14 @@ type PriceConfigEntry struct {
 
 // VariantConfig defines one experimental arm in eval.yaml.
 type VariantConfig struct {
-	Name         string              `yaml:"name"`
-	Agent        string              `yaml:"agent"`
-	Overlay      string              `yaml:"overlay,omitempty"`
-	PromptPrefix string              `yaml:"prompt_prefix,omitempty"`
-	Model        string              `yaml:"model,omitempty"`
-	EnvAudit     engine.EnvAuditRule `yaml:"env_audit,omitempty"`
+	RequireModelMatch bool                `yaml:"require_model_match,omitempty"`
+	RequirePiStop     bool                `yaml:"require_pi_stop,omitempty"`
+	Name              string              `yaml:"name"`
+	Agent             string              `yaml:"agent"`
+	Overlay           string              `yaml:"overlay,omitempty"`
+	PromptPrefix      string              `yaml:"prompt_prefix,omitempty"`
+	Model             string              `yaml:"model,omitempty"`
+	EnvAudit          engine.EnvAuditRule `yaml:"env_audit,omitempty"`
 }
 
 // ParseBudgetNanoUSD converts human money strings like "$0.50", "$0.0001", or "0"

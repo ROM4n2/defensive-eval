@@ -49,7 +49,7 @@ func Main(args []string) int {
 	return Run(args, Deps{})
 }
 
-// Run dispatches the 6 human-friendly CLI commands: init, run, compare, inspect, rescore, verify-task.
+// Run dispatches the evaluation CLI.
 func Run(args []string, deps Deps) int {
 	deps = deps.withDefaults()
 	if len(args) == 0 {
@@ -59,6 +59,8 @@ func Run(args []string, deps Deps) int {
 	cmd, rest := args[0], args[1:]
 	var err error
 	switch cmd {
+	case "load-benchmarks":
+		err = cmdLoadBenchmarks(rest, deps)
 	case "init":
 		err = cmdInit(rest, deps)
 	case "run":
@@ -90,6 +92,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage: dfs-eval <command> [options]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "commands:")
+	fmt.Fprintln(w, "  load-benchmarks <source> <new-dir> Check and copy pinned benchmark data offline")
 	fmt.Fprintln(w, "  init [dir]                         Create starter eval.yaml and sample task")
 	fmt.Fprintln(w, "  run [eval.yaml] [--resume ID]      Run evaluation matrix with live progress")
 	fmt.Fprintln(w, "  compare <run-a> [run-b]            Show variant matrix or paired run comparison")
@@ -588,12 +591,14 @@ func loadVariants(cfg EvalConfig) ([]engine.VariantSpec, string, error) {
 			model = strings.TrimSpace(cfg.Model)
 		}
 		out = append(out, engine.VariantSpec{
-			Name:         vc.Name,
-			Agent:        agent,
-			Overlay:      ov,
-			PromptPrefix: vc.PromptPrefix,
-			Model:        model,
-			EnvAudit:     vc.EnvAudit,
+			RequireModelMatch: vc.RequireModelMatch,
+			RequirePiStop:     vc.RequirePiStop,
+			Name:              vc.Name,
+			Agent:             agent,
+			Overlay:           ov,
+			PromptPrefix:      vc.PromptPrefix,
+			Model:             model,
+			EnvAudit:          vc.EnvAudit,
 		})
 	}
 	return out, firstProto, nil

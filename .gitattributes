@@ -1,0 +1,2 @@
+# The loader pins the manifest bytes, including line endings.
+/docs/benchmarks/SHA256SUMS text eol=lf

@@ -19,13 +19,15 @@ import (
 
 // VariantSpec defines one experimental arm (agent + optional frozen overlay + optional prompt prefix).
 type VariantSpec struct {
-	Name         string
-	Agent        AgentSpec
-	Overlay      *Overlay
-	PromptPrefix string
-	Model        string
-	EnvAudit     EnvAuditRule
-	Upstream     meter.UpstreamProvider // optional per-variant override of RunSpec.Upstream
+	RequireModelMatch bool
+	RequirePiStop     bool
+	Name              string
+	Agent             AgentSpec
+	Overlay           *Overlay
+	PromptPrefix      string
+	Model             string
+	EnvAudit          EnvAuditRule
+	Upstream          meter.UpstreamProvider // optional per-variant override of RunSpec.Upstream
 }
 
 // RunSpec configures an evaluation matrix execution.
@@ -167,12 +169,17 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec, onEvent func(Event)) (Ru
 	existing := map[trialKey]store.TrialRecord{}
 	priors := map[trialKey]trialPrior{}
 	var spent atomic.Int64
-	if snap, loadErr := r.Store.LoadRun(ctx, spec.RunID); loadErr == nil {
+	if snap, loadErr := r.Store.LoadRun(ctx, spec.RunID); loadErr != nil {
+		return RunReport{}, loadErr
+	} else {
 		priors = computeTrialPriors(snap)
 		for _, p := range priors {
 			spent.Add(p.costNano)
 		}
 		for _, tr := range snap.Trials {
+			if strings.HasPrefix(tr.FailureReason, errEvidence.Error()+": ") {
+				return RunReport{}, fmt.Errorf("%w: unresolved %s/%s/%d; review before starting a new run", errEvidence, tr.TaskID, tr.Variant, tr.Repeat)
+			}
 			if isTerminalStatus(tr.Status) {
 				existing[trialKey{tr.TaskID, tr.Variant, tr.Repeat}] = tr
 			}
@@ -206,6 +213,7 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec, onEvent func(Event)) (Ru
 	var wg sync.WaitGroup
 	var firstErrMu sync.Mutex
 	var firstErr error
+	var evidenceHalt atomic.Bool
 	recordErr := func(e error) {
 		firstErrMu.Lock()
 		if firstErr == nil {
@@ -220,6 +228,9 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec, onEvent func(Event)) (Ru
 		go func() {
 			defer wg.Done()
 			for job := range jobCh {
+				if evidenceHalt.Load() {
+					return
+				}
 				if ctx.Err() != nil {
 					tr := store.TrialRecord{
 						RunID:         spec.RunID,
@@ -265,9 +276,11 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec, onEvent func(Event)) (Ru
 				prior := priors[trialKey{job.task.ID, job.variant.Name, job.repeat}]
 				tr, err := r.executeTrialWithRetries(budgetCtx, ctx, spec, job, prior, &spent, &budgetStopped, cancelBudget)
 				if err != nil {
+					evidenceHalt.Store(true)
 					recordErr(err)
 				}
 				if recErr := r.recordTrialDetached(tr); recErr != nil {
+					evidenceHalt.Store(true)
 					recordErr(recErr)
 				}
 				costVal := int64(0)
@@ -291,14 +304,18 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec, onEvent func(Event)) (Ru
 	detCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	finalStatus := "done"
-	if ctx.Err() != nil {
+	if evidenceHalt.Load() {
+		finalStatus = "incomplete"
+	} else if ctx.Err() != nil {
 		finalStatus = "cancelled"
 	} else if budgetStopped.Load() {
 		finalStatus = "budget_stopped"
 	} else if preSnap, sErr := r.Store.LoadRun(detCtx, spec.RunID); sErr == nil {
 		finalStatus = incompleteMatrixStatus(spec, preSnap)
 	}
-	_ = r.Store.UpdateRunStatus(detCtx, spec.RunID, finalStatus)
+	if err := r.Store.UpdateRunStatus(detCtx, spec.RunID, finalStatus); err != nil {
+		recordErr(err)
+	}
 
 	snap, loadErr := r.Store.LoadRun(context.Background(), spec.RunID)
 	if loadErr != nil {
@@ -360,6 +377,9 @@ func (r *Runner) validateSpec(spec *RunSpec) error {
 			return Permanent(fmt.Errorf("%w: duplicate variant name %q", ErrAgentInvalid, name))
 		}
 		seenVariants[name] = true
+		if v.RequireModelMatch && (effectiveModel(v) == "" || spec.Catalog == nil || spec.AllowUnpriced) {
+			return Permanent(fmt.Errorf("%w: model matching requires a priced model", ErrAgentInvalid))
+		}
 		if err := ValidateAgentSpec(v.Agent); err != nil {
 			return err
 		}
@@ -407,6 +427,9 @@ func (r *Runner) executeTrialWithRetries(budgetCtx, parentCtx context.Context, s
 		last.CostNanoUSD = &costCopy
 		last.CostUnknown = anyUnknown
 		last.DurationMS = max(int64(1), totalDur)
+		if errors.Is(err, errEvidence) {
+			return last, err
+		}
 
 		if err == nil || tr.Status == StatusPassed || tr.Status == StatusFailed || tr.Status == StatusTimeout || tr.Status == StatusBudgetExceeded || tr.Status == StatusCancelled || IsPermanent(err) {
 			return last, nil
@@ -471,15 +494,21 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 		_ = up.RevokeKey(detCtx, ephemKey.ID)
 	}()
 
+	var intents atomic.Int64
 	proxy, err := meter.StartProxy(meter.ProxyConfig{
-		ListenAddr:    "0.0.0.0:0",
-		UpstreamBase:  up.BaseURL(),
-		UpstreamKey:   ephemKey.Secret,
-		DefaultModel:  model,
-		AttemptToken:  fmt.Sprintf("%s-%s-%s-r%d-a%d", spec.RunID, sanitizeName(job.task.ID), sanitizeName(job.variant.Name), job.repeat, attempt),
-		Catalog:       spec.Catalog,
-		AllowUnpriced: spec.AllowUnpriced,
-		MaxNanoUSD:    maxProxyNano,
+		ListenAddr:        "0.0.0.0:0",
+		UpstreamBase:      up.BaseURL(),
+		UpstreamKey:       ephemKey.Secret,
+		DefaultModel:      model,
+		RequireModelMatch: job.variant.RequireModelMatch,
+		AttemptToken:      fmt.Sprintf("%s-%s-%s-r%d-a%d", spec.RunID, sanitizeName(job.task.ID), sanitizeName(job.variant.Name), job.repeat, attempt),
+		Catalog:           spec.Catalog,
+		AllowUnpriced:     spec.AllowUnpriced,
+		MaxNanoUSD:        maxProxyNano,
+		OnIntent: func(context.Context, string, string) error {
+			intents.Add(1)
+			return nil
+		},
 		OnCharge: func(_ context.Context, rec meter.ChargeRecord) error {
 			if rec.CostNanoUSD != nil && *rec.CostNanoUSD > 0 {
 				newTotal := spent.Add(*rec.CostNanoUSD)
@@ -497,51 +526,12 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 		return tr, err
 	}
 
-	// Ensure proxy drains and charges are persisted using detached context on exit.
-	flushProxy := func() {
-		detCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = proxy.Close(detCtx)
-		charges := proxy.Charges()
-		var total int64
-		hasUnknown := false
-		for _, c := range charges {
-			if c.CostNanoUSD != nil {
-				total += *c.CostNanoUSD
-			} else if c.StatusCode == 200 {
-				hasUnknown = true
-			}
-			_ = r.Store.AppendCharge(detCtx, store.ChargeRow{
-				RunID:            spec.RunID,
-				TaskID:           job.task.ID,
-				Variant:          job.variant.Name,
-				Repeat:           job.repeat,
-				LocalRequestID:   c.LocalRequestID,
-				Protocol:         c.Protocol,
-				UpstreamID:       c.UpstreamID,
-				RequestedModel:   c.RequestedModel,
-				ServedModel:      c.ServedModel,
-				InputTokens:      c.Usage.InputTokens,
-				OutputTokens:     c.Usage.OutputTokens,
-				CacheReadTokens:  c.Usage.CacheReadTokens,
-				CacheWriteTokens: c.Usage.CacheWriteTokens,
-				CostNanoUSD:      c.CostNanoUSD,
-				StatusCode:       c.StatusCode,
-				DurationMS:       c.DurationMS,
-				Error:            c.Error,
-				CreatedAt:        time.Now().UTC(),
-			})
+	agentStarted := false
+	defer func() {
+		if issue := r.settleCharges(proxy, &tr, model, job.variant.RequireModelMatch, agentStarted, &intents); issue != nil {
+			retErr = errors.Join(retErr, evidenceFailure(&tr, issue))
 		}
-		if len(charges) > 0 || total > 0 {
-			costCopy := total
-			tr.CostNanoUSD = &costCopy
-			tr.CostUnknown = hasUnknown
-		} else {
-			zero := int64(0)
-			tr.CostNanoUSD = &zero
-		}
-	}
-	defer flushProxy()
+	}()
 
 	// Stage clean workspace copy & pristine baseline snapshot (never contains hidden/ or verify).
 	tmpRoot, err := os.MkdirTemp("", "dfs-trial-*")
@@ -650,6 +640,7 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 
 	// Run Agent container (2-hop direct Docker with Option A --internal network relay).
 	agentName := fmt.Sprintf("agent-%s-%s-r%d-a%d-%d", sanitizeName(job.task.ID), sanitizeName(job.variant.Name), job.repeat, attempt, time.Now().UnixNano())
+	agentStarted = true
 	agentRes, runErr := r.Sandbox.Run(budgetCtx, sandbox.ContainerSpec{
 		Name:            agentName,
 		Image:           spec.Image,
@@ -741,11 +732,8 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 		Name:           fmt.Sprintf("verify-%s-%s-r%d-a%d-%d", sanitizeName(job.task.ID), sanitizeName(job.variant.Name), job.repeat, attempt, time.Now().UnixNano()),
 	})
 	tr.VerifierContainer = scoreRes.VerifierContainer
-	if outDigest, dErr := r.Store.PutBlob([]byte(scoreRes.Output)); dErr == nil {
-		tr.VerifierOutputDigest = outDigest
-	} else if sErr == nil {
-		sErr = fmt.Errorf("archive verifier output: %w", dErr)
-	}
+	outDigest, archiveErr := r.Store.PutBlob([]byte(scoreRes.Output))
+	tr.VerifierOutputDigest = outDigest
 	tr.Status = scoreRes.Status
 	if parentCtx.Err() != nil {
 		tr.Status = StatusCancelled
@@ -755,10 +743,20 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 		tr.Status = StatusBudgetExceeded
 		tr.FailureReason = "run-wide max budget reached"
 		sErr = nil
+	} else if sErr != nil && tr.Status == StatusPassed {
+		sErr = evidenceFailure(&tr, sErr)
 	} else if sErr != nil {
 		tr.FailureReason = sErr.Error()
+	} else if job.variant.RequirePiStop && (tr.Status == StatusPassed || tr.Status == StatusFailed) {
+		sErr = applyPiStop(&tr, agentRes.Stderr)
+		if tr.Status == StatusFailed && tr.FailureReason == "" {
+			tr.FailureReason = firstLine(scoreRes.Output)
+		}
 	} else if scoreRes.Status != StatusPassed {
 		tr.FailureReason = firstLine(scoreRes.Output)
+	}
+	if archiveErr != nil {
+		sErr = errors.Join(sErr, evidenceFailure(&tr, fmt.Errorf("archive verifier output: %w", archiveErr)))
 	}
 	tr.DurationMS = max(int64(1), time.Since(started).Milliseconds())
 	tr.FinishedAt = time.Now().UTC()

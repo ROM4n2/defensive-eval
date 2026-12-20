@@ -34,18 +34,19 @@ type ChargeRecord struct {
 
 // ProxyConfig configures a per-attempt metering Proxy.
 type ProxyConfig struct {
-	ListenAddr    string
-	UpstreamBase  string
-	UpstreamKey   string
-	DefaultModel  string
-	AttemptToken  string
-	Catalog       *PriceCatalog
-	AllowUnpriced bool
-	MaxNanoUSD    int64 // 0 disables local hard budget cutoff
-	Codecs        []Codec
-	HTTPClient    *http.Client
-	OnIntent      func(ctx context.Context, localReqID, source string) error
-	OnCharge      func(ctx context.Context, rec ChargeRecord) error
+	ListenAddr        string
+	UpstreamBase      string
+	UpstreamKey       string
+	DefaultModel      string
+	RequireModelMatch bool
+	AttemptToken      string
+	Catalog           *PriceCatalog
+	AllowUnpriced     bool
+	MaxNanoUSD        int64 // 0 disables local hard budget cutoff
+	Codecs            []Codec
+	HTTPClient        *http.Client
+	OnIntent          func(ctx context.Context, localReqID, source string) error
+	OnCharge          func(ctx context.Context, rec ChargeRecord) error
 }
 
 // Proxy is a per-attempt HTTP reverse proxy supporting all 4 LLM wire protocols,
@@ -260,6 +261,11 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request, codec Codec) {
 		return
 	}
 	reqModel := codec.ExtractModel(r.URL.Path, rawBody)
+	if p.cfg.RequireModelMatch && (reqModel == "" || reqModel != p.cfg.DefaultModel) {
+		p.recordCharge(ChargeRecord{LocalRequestID: localReqID, Protocol: codec.Name(), RequestedModel: reqModel, StatusCode: http.StatusBadRequest, Error: "model mismatch"})
+		http.Error(w, "model mismatch", http.StatusBadRequest)
+		return
+	}
 	if reqModel == "" {
 		reqModel = strings.TrimSpace(p.cfg.DefaultModel)
 	}
@@ -369,7 +375,10 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request, codec Codec) {
 	streamOK := streamCleanEOF || (isSSE(contentType, respBuf.Bytes()) && errors.Is(readErr, context.Canceled))
 	if !respOverflow && parsed.Usage.Complete && streamOK {
 		priceCtx, cancelPrice := detachedTeardownCtx(r.Context(), 5*time.Second)
-		price, ok := p.resolvePrice(priceCtx, parsed.Model, prePrice, hasPrePrice)
+		// A different served model must have its own quote. Some legacy
+		// protocols omit identity; strict experiments cannot infer it.
+		sameModel := parsed.Model == reqModel || (parsed.Model == "" && !p.cfg.RequireModelMatch)
+		price, ok := p.resolvePrice(priceCtx, parsed.Model, prePrice, hasPrePrice && sameModel)
 		cancelPrice()
 		if ok {
 			if cost, cErr := ComputeCostNanoUSD(price, parsed.Usage); cErr == nil {

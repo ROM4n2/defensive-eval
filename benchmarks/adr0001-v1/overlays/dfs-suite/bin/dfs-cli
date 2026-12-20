@@ -1,2 +1,0 @@
-#!/bin/sh
-PYTHONPATH=/overlay/pylib exec python3 -m dfs_cli "$@"
