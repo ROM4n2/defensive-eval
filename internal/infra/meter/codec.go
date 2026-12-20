@@ -174,27 +174,28 @@ func (OpenAIChatCodec) ParseResponse(contentType string, body []byte) ParsedResp
 }
 
 type openAIChatUsage struct {
-	PromptTokens        int64 `json:"prompt_tokens"`
-	CompletionTokens    int64 `json:"completion_tokens"`
+	PromptTokens        *int64 `json:"prompt_tokens"`
+	CompletionTokens    *int64 `json:"completion_tokens"`
 	PromptTokensDetails *struct {
 		CachedTokens int64 `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
 }
 
 func normalizeOpenAIChatUsage(u *openAIChatUsage) Usage {
-	if u == nil {
+	if u == nil || u.PromptTokens == nil || u.CompletionTokens == nil {
 		return Usage{}
 	}
 	var cached int64
 	if u.PromptTokensDetails != nil {
 		cached = u.PromptTokensDetails.CachedTokens
 	}
-	if u.PromptTokens < 0 || u.CompletionTokens < 0 || cached < 0 {
+	prompt, completion := *u.PromptTokens, *u.CompletionTokens
+	if prompt < 0 || completion < 0 || cached < 0 {
 		return Usage{}
 	}
 	out := Usage{
-		InputTokens:     max(int64(0), u.PromptTokens-cached),
-		OutputTokens:    u.CompletionTokens,
+		InputTokens:     max(int64(0), prompt-cached),
+		OutputTokens:    completion,
 		CacheReadTokens: cached,
 	}
 	out.Complete = usageSane(out)

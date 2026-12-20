@@ -43,6 +43,8 @@ type ProxyConfig struct {
 	Catalog           *PriceCatalog
 	AllowUnpriced     bool
 	MaxNanoUSD        int64 // 0 disables local hard budget cutoff
+	Guard             *RequestGuard
+	PriorRequests     int // persisted request rows already recorded for this trial
 	Codecs            []Codec
 	HTTPClient        *http.Client
 	OnIntent          func(ctx context.Context, localReqID, source string) error
@@ -66,6 +68,10 @@ type Proxy struct {
 	spentNano      int64
 	budgetExceeded bool
 	chargeErrs     []error
+	guardSlot      chan struct{}
+	bound          reservation
+	limitReason    string
+	halted         bool
 }
 
 // maxRespBuf caps buffered response bytes used for usage parsing (also the SSE line cap).
@@ -100,6 +106,17 @@ func StartProxy(cfg ProxyConfig) (*Proxy, error) {
 	upstream = strings.TrimSuffix(upstream, "/v1beta")
 	upstream = strings.TrimSuffix(upstream, "/v1")
 
+	var bound reservation
+	if cfg.Guard != nil {
+		if cfg.AllowUnpriced || cfg.Catalog == nil {
+			return nil, fmt.Errorf("%w: request guard requires a frozen price catalog", ErrInvalidConfig)
+		}
+		bound, err = cfg.Catalog.reserve(strings.TrimSpace(cfg.DefaultModel), *cfg.Guard, cfg.MaxNanoUSD)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
+	}
+
 	p := &Proxy{
 		cfg:        cfg,
 		upstream:   upstream,
@@ -107,7 +124,12 @@ func StartProxy(cfg ProxyConfig) (*Proxy, error) {
 		client:     client,
 		codecs:     codecs,
 		listener:   ln,
+		bound:      bound,
 	}
+	if cfg.Guard != nil {
+		p.guardSlot = make(chan struct{}, 1)
+	}
+	p.seq = cfg.PriorRequests
 	p.server = &http.Server{
 		Handler:           http.HandlerFunc(p.route),
 		ReadHeaderTimeout: 15 * time.Second,
@@ -236,15 +258,26 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request, codec Codec) {
 		return
 	}
 
-	p.mu.Lock()
-	if p.cfg.MaxNanoUSD > 0 && p.spentNano >= p.cfg.MaxNanoUSD {
-		p.budgetExceeded = true
-		p.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusPaymentRequired)
-		_, _ = io.WriteString(w, `{"error":{"message":"trial hard budget limit reached","type":"budget_exceeded"}}`)
+	if p.cfg.Guard != nil {
+		if codec.Name() != "openai-chat" {
+			p.halt("request guard only supports openai-chat")
+			http.Error(w, "request guard only supports openai-chat", http.StatusBadRequest)
+			return
+		}
+		// Serialize guarded requests: one in-flight request owns its worst-case
+		// reservation until the charge record reaches the ledger.
+		select {
+		case p.guardSlot <- struct{}{}:
+			defer func() { <-p.guardSlot }()
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if !p.admit() {
+		writeLimitRejection(w, p.LimitReason())
 		return
 	}
+	p.mu.Lock()
 	p.seq++
 	seq := p.seq
 	p.mu.Unlock()
@@ -293,9 +326,21 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request, codec Codec) {
 		http.Error(w, "prepare upstream request failed", http.StatusBadRequest)
 		return
 	}
+	if p.cfg.Guard != nil {
+		preparedBody, err = p.bound.prepare(preparedBody, strings.TrimSpace(p.cfg.DefaultModel))
+		if err != nil {
+			http.Error(w, "prepare guarded request failed: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 
 	if p.cfg.OnIntent != nil {
 		if err := p.cfg.OnIntent(r.Context(), localReqID, source); err != nil {
+			p.mu.Lock()
+			p.halted = true
+			p.limitReason = "record request intent failed"
+			p.chargeErrs = append(p.chargeErrs, fmt.Errorf("persist request intent %s: %w", localReqID, err))
+			p.mu.Unlock()
 			http.Error(w, "record request intent failed", http.StatusServiceUnavailable)
 			return
 		}
@@ -438,6 +483,14 @@ func (p *Proxy) recordCharge(rec ChargeRecord) {
 		p.spentNano += *rec.CostNanoUSD
 		if p.cfg.MaxNanoUSD > 0 && p.spentNano >= p.cfg.MaxNanoUSD {
 			p.budgetExceeded = true
+			if p.limitReason == "" {
+				p.limitReason = "trial hard budget limit reached"
+			}
+		}
+	} else if p.cfg.RequireModelMatch || p.cfg.Guard != nil {
+		p.halted = true
+		if p.limitReason == "" {
+			p.limitReason = "missing or invalid billing evidence"
 		}
 	}
 	p.mu.Unlock()
@@ -460,4 +513,16 @@ func randomHex16() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+func writeLimitRejection(w http.ResponseWriter, reason string) {
+	if strings.TrimSpace(reason) == "" {
+		reason = ErrBudgetExceeded.Error()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusPaymentRequired)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{
+		"message": reason,
+		"type":    "budget_exceeded",
+	}})
 }

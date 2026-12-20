@@ -298,6 +298,7 @@ func cmdRun(args []string, deps Deps) error {
 		CPUs:                cfg.CPUs,
 		MaxTrialNanoUSD:     trialBudget,
 		MaxTotalNanoUSD:     totalBudget,
+		Guard:               cfg.RequestGuard,
 		Catalog:             cat,
 		Upstream:            upstream,
 		GatewayHost:         cfg.GatewayHost,

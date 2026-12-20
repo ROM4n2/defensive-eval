@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"dfs-eval/internal/infra/meter"
@@ -92,16 +93,17 @@ func TestChargeStorageFailureStopsDispatch(t *testing.T) {
 	if _, err = db.Exec("CREATE TRIGGER reject_charge BEFORE INSERT ON charges BEGIN SELECT RAISE(ABORT,'fixture rejection'); END"); err != nil {
 		t.Fatal(err)
 	}
-	up := r4Upstream(t, nil)
+	var hits atomic.Int64
+	up := r4Upstream(t, &hits)
 	spec := r4Spec(t, r4Tasks(t, 2), meter.NewDirectUpstream("d", up.URL, "k"))
 	sb := &fakeSandbox{agentFn: func(_ context.Context, s sandbox.ContainerSpec) (sandbox.ContainerResult, error) {
-		if callProxy(s) != 200 {
-			t.Error("fixture call failed")
+		if callProxy(s) == 200 {
+			t.Error("request must be refused when intent persistence fails")
 		}
 		return sandbox.ContainerResult{ContainerName: s.Name}, nil
 	}}
 	rep, err := NewRunner(st, sb).Run(t.Context(), spec, nil)
-	if !errors.Is(err, errEvidence) || !strings.Contains(err.Error(), "fixture rejection") || len(rep.Trials) != 1 || sb.agentCalls != 1 || rep.Trials[0].Status != StatusInfraError || !rep.Trials[0].CostUnknown {
-		t.Fatalf("err=%v trials=%+v", err, rep.Trials)
+	if !errors.Is(err, errEvidence) || !strings.Contains(err.Error(), "fixture rejection") || len(rep.Trials) != 1 || sb.agentCalls != 1 || rep.Trials[0].Status != StatusInfraError || !rep.Trials[0].CostUnknown || hits.Load() != 0 {
+		t.Fatalf("err=%v trials=%+v hits=%d", err, rep.Trials, hits.Load())
 	}
 }

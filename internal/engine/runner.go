@@ -49,6 +49,7 @@ type RunSpec struct {
 	CPUs                string
 	MaxTrialNanoUSD     int64
 	MaxTotalNanoUSD     int64
+	Guard               *meter.RequestGuard
 	Catalog             *meter.PriceCatalog
 	Upstream            meter.UpstreamProvider
 	GatewayHost         string
@@ -274,6 +275,31 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec, onEvent func(Event)) (Ru
 				}
 				emit(Event{Kind: "trial_start", TaskID: job.task.ID, Variant: job.variant.Name, Repeat: job.repeat})
 				prior := priors[trialKey{job.task.ID, job.variant.Name, job.repeat}]
+				if spec.Guard != nil && prior.costUnknown {
+					ev := fmt.Errorf("%w: unresolved prior billing evidence for %s/%s/r%d", errEvidence, job.task.ID, job.variant.Name, job.repeat)
+					var costPtr *int64
+					if prior.costNano > 0 {
+						c := prior.costNano
+						costPtr = &c
+					}
+					tr := store.TrialRecord{
+						RunID:         spec.RunID,
+						TaskID:        job.task.ID,
+						Variant:       job.variant.Name,
+						Repeat:        job.repeat,
+						Status:        StatusInfraError,
+						FailureReason: ev.Error(),
+						CostNanoUSD:   costPtr,
+						CostUnknown:   true,
+						FinishedAt:    time.Now().UTC(),
+					}
+					evidenceHalt.Store(true)
+					recordErr(ev)
+					if recErr := r.recordTrialDetached(tr); recErr != nil {
+						recordErr(recErr)
+					}
+					continue
+				}
 				tr, err := r.executeTrialWithRetries(budgetCtx, ctx, spec, job, prior, &spent, &budgetStopped, cancelBudget)
 				if err != nil {
 					evidenceHalt.Store(true)
@@ -380,6 +406,12 @@ func (r *Runner) validateSpec(spec *RunSpec) error {
 		if v.RequireModelMatch && (effectiveModel(v) == "" || spec.Catalog == nil || spec.AllowUnpriced) {
 			return Permanent(fmt.Errorf("%w: model matching requires a priced model", ErrAgentInvalid))
 		}
+		if v.RequireModelMatch && (spec.MaxTrialNanoUSD > 0 || spec.MaxTotalNanoUSD > 0) && spec.Guard == nil {
+			return Permanent(fmt.Errorf("%w: strict paid run requires a request guard", ErrAgentInvalid))
+		}
+		if spec.Guard != nil && !v.RequireModelMatch {
+			return Permanent(fmt.Errorf("%w: request guard requires require_model_match", ErrAgentInvalid))
+		}
 		if err := ValidateAgentSpec(v.Agent); err != nil {
 			return err
 		}
@@ -395,6 +427,23 @@ func (r *Runner) validateSpec(spec *RunSpec) error {
 	}
 	if spec.Jobs == 0 {
 		spec.Jobs = 1
+	}
+	if spec.Guard != nil {
+		if spec.Catalog == nil || spec.AllowUnpriced {
+			return Permanent(fmt.Errorf("%w: request guard requires a frozen price catalog", meter.ErrInvalidConfig))
+		}
+		if spec.MaxRetries != 0 {
+			return Permanent(fmt.Errorf("%w: request guard requires max_retries=0", ErrAgentInvalid))
+		}
+		if spec.Jobs != 1 {
+			return Permanent(fmt.Errorf("%w: request guard requires serial jobs=1", ErrAgentInvalid))
+		}
+		limit := minPositive(spec.MaxTrialNanoUSD, spec.MaxTotalNanoUSD)
+		for _, v := range spec.Variants {
+			if err := spec.Catalog.ValidateGuard(effectiveModel(v), *spec.Guard, limit); err != nil {
+				return Permanent(fmt.Errorf("%w: %v", meter.ErrInvalidConfig, err))
+			}
+		}
 	}
 	if spec.TrialTimeout <= 0 {
 		spec.TrialTimeout = 5 * time.Minute
@@ -414,7 +463,7 @@ func (r *Runner) executeTrialWithRetries(budgetCtx, parentCtx context.Context, s
 	var totalDur int64
 	anyUnknown := prior.costUnknown
 	for attempt := 0; attempt <= spec.MaxRetries; attempt++ {
-		tr, err := r.executeSingleTrial(budgetCtx, parentCtx, spec, job, prior.nextAttempt+attempt, spent, budgetStopped, cancelBudget)
+		tr, err := r.executeSingleTrial(budgetCtx, parentCtx, spec, job, prior, prior.nextAttempt+attempt, spent, budgetStopped, cancelBudget)
 		if tr.CostNanoUSD != nil {
 			totalCost += *tr.CostNanoUSD
 		}
@@ -441,7 +490,7 @@ func (r *Runner) executeTrialWithRetries(budgetCtx, parentCtx context.Context, s
 	return last, nil
 }
 
-func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec RunSpec, job trialJob, attempt int, spent *atomic.Int64, budgetStopped *atomic.Bool, cancelBudget context.CancelFunc) (tr store.TrialRecord, retErr error) {
+func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec RunSpec, job trialJob, prior trialPrior, attempt int, spent *atomic.Int64, budgetStopped *atomic.Bool, cancelBudget context.CancelFunc) (tr store.TrialRecord, retErr error) {
 	started := time.Now()
 	tr = store.TrialRecord{
 		RunID:      spec.RunID,
@@ -468,7 +517,17 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 		}
 		remaining = rem
 	}
-	maxProxyNano := minPositive(spec.MaxTrialNanoUSD, remaining)
+	var trialRemaining int64
+	if spec.MaxTrialNanoUSD > 0 {
+		trialRemaining = spec.MaxTrialNanoUSD - prior.costNano
+		if trialRemaining <= 0 {
+			tr.Status = StatusBudgetExceeded
+			tr.FailureReason = "trial max budget reached"
+			tr.DurationMS = max(int64(1), time.Since(started).Milliseconds())
+			return tr, nil
+		}
+	}
+	maxProxyNano := minPositive(trialRemaining, remaining)
 
 	ephemKey, err := up.IssueKey(budgetCtx, model, maxProxyNano, ttlSec)
 	if err != nil {
@@ -491,10 +550,16 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 	defer func() {
 		detCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = up.RevokeKey(detCtx, ephemKey.ID)
+		if rErr := up.RevokeKey(detCtx, ephemKey.ID); rErr != nil {
+			retErr = errors.Join(retErr, evidenceFailure(&tr, fmt.Errorf("revoke upstream key: %w", rErr)))
+		}
 	}()
 
 	var intents atomic.Int64
+	priorRequests := 0
+	if spec.Guard != nil {
+		priorRequests = prior.requests
+	}
 	proxy, err := meter.StartProxy(meter.ProxyConfig{
 		ListenAddr:        "0.0.0.0:0",
 		UpstreamBase:      up.BaseURL(),
@@ -505,7 +570,22 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 		Catalog:           spec.Catalog,
 		AllowUnpriced:     spec.AllowUnpriced,
 		MaxNanoUSD:        maxProxyNano,
-		OnIntent: func(context.Context, string, string) error {
+		Guard:             spec.Guard,
+		PriorRequests:     priorRequests,
+		OnIntent: func(_ context.Context, localReqID, source string) error {
+			detCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := r.Store.AppendCharge(detCtx, store.ChargeRow{
+				RunID:          tr.RunID,
+				TaskID:         tr.TaskID,
+				Variant:        tr.Variant,
+				Repeat:         tr.Repeat,
+				LocalRequestID: localReqID,
+				Protocol:       strings.TrimPrefix(source, "meter:"),
+				CreatedAt:      time.Now().UTC(),
+			}); err != nil {
+				return err
+			}
 			intents.Add(1)
 			return nil
 		},
@@ -672,6 +752,9 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 	if budgetCtx.Err() != nil || proxy.BudgetExceeded() {
 		tr.Status = StatusBudgetExceeded
 		tr.FailureReason = "trial hard budget cutoff triggered"
+		if reason := proxy.LimitReason(); reason != "" {
+			tr.FailureReason = reason
+		}
 		tr.DurationMS = max(int64(1), time.Since(started).Milliseconds())
 		return tr, nil
 	}
@@ -801,6 +884,7 @@ type trialPrior struct {
 	nextAttempt int
 	costNano    int64
 	costUnknown bool
+	requests    int
 }
 
 func computeTrialPriors(snap store.RunSnapshot) map[trialKey]trialPrior {
@@ -810,9 +894,10 @@ func computeTrialPriors(snap store.RunSnapshot) map[trialKey]trialPrior {
 		k := trialKey{c.TaskID, c.Variant, c.Repeat}
 		seenCharges[k] = true
 		p := priors[k]
+		p.requests++
 		if c.CostNanoUSD != nil {
 			p.costNano += *c.CostNanoUSD
-		} else if c.StatusCode == 200 {
+		} else if c.StatusCode == 0 || c.StatusCode == 200 {
 			p.costUnknown = true
 		}
 		if a, ok := parseAttemptFromReqID(c.LocalRequestID); ok && a+1 > p.nextAttempt {

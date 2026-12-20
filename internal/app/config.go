@@ -44,6 +44,7 @@ type EvalConfig struct {
 	MagpieAccounts []string                    `yaml:"magpie_accounts,omitempty"`
 	GatewayHost    string                      `yaml:"gateway_host,omitempty"`
 	AllowUnpriced  bool                        `yaml:"allow_unpriced,omitempty"`
+	RequestGuard   *meter.RequestGuard         `yaml:"request_guard,omitempty"`
 	Prices         map[string]PriceConfigEntry `yaml:"prices,omitempty"`
 
 	// BaseDir is the directory containing eval.yaml (populated on load).
