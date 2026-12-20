@@ -123,6 +123,21 @@ func TestParseHumanMoneyAndDuration(t *testing.T) {
 	}
 }
 
+func TestLoadEvalConfigLoadsFrozenTrialSchedule(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "eval.yaml")
+	data := "name: frozen\nimage: test\ntasks: [task-a]\nvariants: [{name: A, agent: pi}]\nschedule:\n  - task_id: task-a\n    task_digest: abc123\n    repeat: 1\n    variant: A\n"
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadEvalConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Schedule) != 1 || cfg.Schedule[0].TaskID != "task-a" || cfg.Schedule[0].TaskDigest != "abc123" || cfg.Schedule[0].Variant != "A" || cfg.Schedule[0].Repeat != 1 {
+		t.Fatalf("schedule not loaded exactly: %+v", cfg.Schedule)
+	}
+}
+
 func TestCLIFullLifecycleInitVerifyRunCompareInspectRescore(t *testing.T) {
 	dir := t.TempDir()
 	var stdout, stderr bytes.Buffer

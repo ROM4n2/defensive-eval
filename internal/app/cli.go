@@ -287,6 +287,7 @@ func cmdRun(args []string, deps Deps) error {
 		ConfigYAML:          cfg.RawYAML,
 		Tasks:               tasks,
 		Variants:            variants,
+		Schedule:            cfg.Schedule,
 		Image:               cfg.Image,
 		ExpectedImageDigest: cfg.ImageDigest,
 		Repeats:             cfg.Repeats,

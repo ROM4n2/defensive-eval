@@ -27,6 +27,7 @@ type EvalConfig struct {
 	ImageDigest    string                      `yaml:"image_digest,omitempty"`
 	Tasks          []string                    `yaml:"tasks"`
 	Variants       []VariantConfig             `yaml:"variants"`
+	Schedule       []engine.TrialSlot          `yaml:"schedule,omitempty"`
 	Repeats        int                         `yaml:"repeats,omitempty"`
 	Jobs           int                         `yaml:"jobs,omitempty"`
 	Retries        int                         `yaml:"retries,omitempty"`

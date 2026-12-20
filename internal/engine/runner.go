@@ -55,6 +55,15 @@ type RunSpec struct {
 	GatewayHost         string
 	Resume              bool
 	AllowUnpriced       bool
+	Schedule            []TrialSlot
+}
+
+// TrialSlot freezes one cell in an explicitly preregistered run order.
+type TrialSlot struct {
+	TaskID     string `json:"task_id" yaml:"task_id"`
+	TaskDigest string `json:"task_digest" yaml:"task_digest"`
+	Variant    string `json:"variant" yaml:"variant"`
+	Repeat     int    `json:"repeat" yaml:"repeat"`
 }
 
 // Event reports live trial lifecycle updates to CLI renderers.
@@ -67,6 +76,7 @@ type Event struct {
 	Status      string    `json:"status,omitempty"`
 	Message     string    `json:"message,omitempty"`
 	CostNanoUSD int64     `json:"cost_nano_usd,omitempty"`
+	Slot        int       `json:"slot,omitempty"`
 }
 
 // RunReport summarizes a completed or interrupted run derived from deduplicated SQLite rows.
@@ -94,7 +104,68 @@ type trialJob struct {
 	task    Task
 	variant VariantSpec
 	repeat  int
+	slot    int
 }
+
+func buildTrialJobs(spec RunSpec, existing map[trialKey]struct{}) ([]trialJob, error) {
+	tasks := make(map[string]Task, len(spec.Tasks))
+	for _, task := range spec.Tasks {
+		tasks[task.ID] = task
+	}
+	variants := make(map[string]VariantSpec, len(spec.Variants))
+	for _, variant := range spec.Variants {
+		variants[variant.Name] = variant
+	}
+	var jobs []trialJob
+	if len(spec.Schedule) == 0 {
+		for _, task := range spec.Tasks {
+			for _, variant := range spec.Variants {
+				for repeat := 1; repeat <= spec.Repeats; repeat++ {
+					key := trialKey{task.ID, variant.Name, repeat}
+					if !spec.Resume || !hasTrialKey(existing, key) {
+						jobs = append(jobs, trialJob{task: task, variant: variant, repeat: repeat})
+					}
+				}
+			}
+		}
+		return jobs, nil
+	}
+	if spec.Jobs != 1 {
+		return nil, fmt.Errorf("frozen schedule requires jobs=1")
+	}
+	want := len(spec.Tasks) * len(spec.Variants) * spec.Repeats
+	if len(spec.Schedule) != want {
+		return nil, fmt.Errorf("frozen schedule has %d slots, want %d", len(spec.Schedule), want)
+	}
+	seen := make(map[trialKey]struct{}, want)
+	for i, slot := range spec.Schedule {
+		task, ok := tasks[slot.TaskID]
+		if !ok {
+			return nil, fmt.Errorf("frozen schedule slot %d references unknown task %q", i+1, slot.TaskID)
+		}
+		if task.Digest != slot.TaskDigest {
+			return nil, fmt.Errorf("frozen schedule slot %d task digest mismatch for %q", i+1, slot.TaskID)
+		}
+		variant, ok := variants[slot.Variant]
+		if !ok {
+			return nil, fmt.Errorf("frozen schedule slot %d references unknown variant %q", i+1, slot.Variant)
+		}
+		if slot.Repeat < 1 || slot.Repeat > spec.Repeats {
+			return nil, fmt.Errorf("frozen schedule slot %d has invalid repeat %d", i+1, slot.Repeat)
+		}
+		key := trialKey{slot.TaskID, slot.Variant, slot.Repeat}
+		if _, duplicate := seen[key]; duplicate {
+			return nil, fmt.Errorf("frozen schedule duplicates %s/%s/r%d", key.taskID, key.variant, key.repeat)
+		}
+		seen[key] = struct{}{}
+		if !spec.Resume || !hasTrialKey(existing, key) {
+			jobs = append(jobs, trialJob{task: task, variant: variant, repeat: slot.Repeat, slot: i + 1})
+		}
+	}
+	return jobs, nil
+}
+
+func hasTrialKey(keys map[trialKey]struct{}, key trialKey) bool { _, ok := keys[key]; return ok }
 
 // Runner orchestrates preflight validation, bounded concurrency, metering,
 // adversarial isolation, and absolute-progress SQLite persistence.
@@ -146,6 +217,11 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec, onEvent func(Event)) (Ru
 			}
 		}
 	}
+	if len(spec.Schedule) > 0 {
+		if _, err := buildTrialJobs(spec, nil); err != nil {
+			return RunReport{}, Permanent(err)
+		}
+	}
 
 	var maxTotalPtr *int64
 	if spec.MaxTotalNanoUSD > 0 {
@@ -167,7 +243,7 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec, onEvent func(Event)) (Ru
 	emit(Event{Kind: "preflight", Message: fmt.Sprintf("image=%s digest=%s", spec.Image, shortDigest(imgDigest))})
 
 	// Absolute progress semantics: load already-terminal trials and prior charge accounting from SQLite.
-	existing := map[trialKey]store.TrialRecord{}
+	existing := map[trialKey]struct{}{}
 	priors := map[trialKey]trialPrior{}
 	var spent atomic.Int64
 	if snap, loadErr := r.Store.LoadRun(ctx, spec.RunID); loadErr != nil {
@@ -182,23 +258,14 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec, onEvent func(Event)) (Ru
 				return RunReport{}, fmt.Errorf("%w: unresolved %s/%s/%d; review before starting a new run", errEvidence, tr.TaskID, tr.Variant, tr.Repeat)
 			}
 			if isTerminalStatus(tr.Status) {
-				existing[trialKey{tr.TaskID, tr.Variant, tr.Repeat}] = tr
+				existing[trialKey{tr.TaskID, tr.Variant, tr.Repeat}] = struct{}{}
 			}
 		}
 	}
 
-	var jobs []trialJob
-	for _, task := range spec.Tasks {
-		for _, variant := range spec.Variants {
-			for rep := 1; rep <= spec.Repeats; rep++ {
-				if spec.Resume {
-					if _, done := existing[trialKey{task.ID, variant.Name, rep}]; done {
-						continue
-					}
-				}
-				jobs = append(jobs, trialJob{task: task, variant: variant, repeat: rep})
-			}
-		}
+	jobs, err := buildTrialJobs(spec, existing)
+	if err != nil {
+		return RunReport{}, Permanent(err)
 	}
 
 	var budgetStopped atomic.Bool
@@ -273,7 +340,7 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec, onEvent func(Event)) (Ru
 					emit(Event{Kind: "budget_stop", TaskID: job.task.ID, Variant: job.variant.Name, Repeat: job.repeat, Status: StatusBudgetExceeded})
 					continue
 				}
-				emit(Event{Kind: "trial_start", TaskID: job.task.ID, Variant: job.variant.Name, Repeat: job.repeat})
+				emit(Event{Kind: "trial_start", TaskID: job.task.ID, Variant: job.variant.Name, Repeat: job.repeat, Slot: job.slot})
 				prior := priors[trialKey{job.task.ID, job.variant.Name, job.repeat}]
 				if spec.Guard != nil && prior.costUnknown {
 					ev := fmt.Errorf("%w: unresolved prior billing evidence for %s/%s/r%d", errEvidence, job.task.ID, job.variant.Name, job.repeat)
