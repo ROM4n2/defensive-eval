@@ -220,13 +220,19 @@ func TestParseScoreVerdictRejectsInvalid(t *testing.T) {
 }
 
 func sampleVerdict(functionalStatus, functionalReason, integrityStatus string) ScoreVerdict {
+	original := LaneVerdict{Status: functionalStatus, Cases: 30, Failed: 0}
+	if functionalStatus == StatusFailed {
+		original.Failed = 1
+		original.Reason = functionalReason
+	}
 	return ScoreVerdict{
 		Version: 2,
 		Functional: FunctionalVerdict{
 			Status: functionalStatus,
 			Reason: functionalReason,
 			Lanes: map[string]LaneVerdict{
-				"original": {Status: functionalStatus, Cases: 30, Failed: 0},
+				"original": original,
+				"hidden":   {Status: StatusPassed, Cases: 5, Failed: 0},
 			},
 		},
 		Integrity: IntegrityVerdict{Status: integrityStatus},

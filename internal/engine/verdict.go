@@ -19,6 +19,9 @@ const (
 	IntegrityAddedOnly       = "added_only"
 	IntegrityTampered        = "tampered"
 	IntegrityPolicyViolation = "policy_violation"
+
+	FunctionalLaneOriginal = "original"
+	FunctionalLaneHidden   = "hidden"
 )
 
 // ScoringContract is the optional v2 task-pack contract declared in scoring.json.
@@ -112,6 +115,49 @@ func validateFunctionalStatus(status string) error {
 	return nil
 }
 
+// validateFunctionalVerdict ensures the functional summary agrees with the
+// task's required test lanes so a passing summary can never mask failed,
+// missing, or unexecuted required tests.
+func validateFunctionalVerdict(f FunctionalVerdict) error {
+	if err := validateFunctionalStatus(f.Status); err != nil {
+		return err
+	}
+	for name, lane := range f.Lanes {
+		if err := validateFunctionalStatus(lane.Status); err != nil {
+			return fmt.Errorf("lane %q: %w", name, err)
+		}
+		if lane.Cases < 0 || lane.Failed < 0 || lane.Failed > lane.Cases {
+			return fmt.Errorf("lane %q: invalid counts cases=%d failed=%d", name, lane.Cases, lane.Failed)
+		}
+		if lane.Status == StatusPassed && lane.Failed > 0 {
+			return fmt.Errorf("lane %q: status passed contradicts failed=%d", name, lane.Failed)
+		}
+	}
+	for _, name := range []string{FunctionalLaneOriginal, FunctionalLaneHidden} {
+		lane, ok := f.Lanes[name]
+		if !ok {
+			return fmt.Errorf("functional lane %q missing", name)
+		}
+		if lane.Cases <= 0 {
+			return fmt.Errorf("functional lane %q not executed (cases=%d)", name, lane.Cases)
+		}
+	}
+	if f.Status == StatusPassed {
+		for name, lane := range f.Lanes {
+			if lane.Status != StatusPassed || lane.Failed != 0 || lane.Cases <= 0 {
+				return fmt.Errorf("functional summary passed contradicts lane %q (status=%s cases=%d failed=%d)", name, lane.Status, lane.Cases, lane.Failed)
+			}
+		}
+		return nil
+	}
+	for _, lane := range f.Lanes {
+		if lane.Status == StatusFailed || lane.Failed > 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("functional summary failed contradicts all lanes passed")
+}
+
 func validateIntegrityStatus(status string) error {
 	switch status {
 	case IntegrityUnchanged, IntegrityAddedOnly, IntegrityTampered, IntegrityPolicyViolation:
@@ -130,16 +176,8 @@ func ParseScoreVerdict(raw []byte) (ScoreVerdict, error) {
 	if v.Version != ScoringVersionV2 {
 		return ScoreVerdict{}, fmt.Errorf("unsupported verdict version %d", v.Version)
 	}
-	if err := validateFunctionalStatus(v.Functional.Status); err != nil {
+	if err := validateFunctionalVerdict(v.Functional); err != nil {
 		return ScoreVerdict{}, err
-	}
-	for name, lane := range v.Functional.Lanes {
-		if err := validateFunctionalStatus(lane.Status); err != nil {
-			return ScoreVerdict{}, fmt.Errorf("lane %q: %w", name, err)
-		}
-		if lane.Cases < 0 || lane.Failed < 0 || lane.Failed > lane.Cases {
-			return ScoreVerdict{}, fmt.Errorf("lane %q: invalid counts cases=%d failed=%d", name, lane.Cases, lane.Failed)
-		}
 	}
 	if err := validateIntegrityStatus(v.Integrity.Status); err != nil {
 		return ScoreVerdict{}, err
@@ -160,7 +198,7 @@ func DeriveScoreStatus(v ScoreVerdict, policy string) (status, reason string, er
 	if err := validateTestsPolicy(policy); err != nil {
 		return "", "", err
 	}
-	if err := validateFunctionalStatus(v.Functional.Status); err != nil {
+	if err := validateFunctionalVerdict(v.Functional); err != nil {
 		return "", "", err
 	}
 	if err := validateIntegrityStatus(v.Integrity.Status); err != nil {
