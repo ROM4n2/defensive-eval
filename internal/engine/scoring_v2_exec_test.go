@@ -29,19 +29,23 @@ func loadV2Task(t *testing.T, policy string) Task {
 }
 
 func v2VerdictJSON(functionalStatus, functionalReason, integrityStatus string, added, valid int) string {
+	laneFailed := 0
+	if functionalStatus == StatusFailed {
+		laneFailed = 1
+	}
 	return fmt.Sprintf(`{
 	  "version": 2,
 	  "functional": {
 	    "status": %q,
 	    "reason": %q,
 	    "lanes": {
-	      "original": {"status": %q, "cases": 30, "failed": 0},
-	      "hidden": {"status": %q, "cases": 5, "failed": 0}
+	      "original": {"status": %q, "cases": 30, "failed": %d},
+	      "hidden": {"status": %q, "cases": 5, "failed": %d}
 	    }
 	  },
 	  "integrity": {"status": %q, "findings": []},
 	  "regression": {"added_cases": %d, "valid_red_green": %d, "invalid_cases": 0, "reasons": []}
-	}`, functionalStatus, functionalReason, functionalStatus, functionalStatus, integrityStatus, added, valid)
+	}`, functionalStatus, functionalReason, functionalStatus, laneFailed, functionalStatus, laneFailed, integrityStatus, added, valid)
 }
 
 func writeVerdictToOut(t *testing.T, spec sandbox.ContainerSpec, content string) {
