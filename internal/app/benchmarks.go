@@ -12,7 +12,7 @@ import (
 )
 
 // SHA-256 of the reviewed SHA256SUMS, never supplied by the source checkout.
-const benchmarkPin = "d6954372bf1516381275e067d42feff27679a245e66f26e18366d61b7e30fec5"
+const benchmarkPin = "6191c13494186ecf936de7e2e676a48d6c86afd9b7bb76e1fef52e82599fbdf8"
 
 func cmdLoadBenchmarks(args []string, deps Deps) error {
 	if len(args) != 2 {

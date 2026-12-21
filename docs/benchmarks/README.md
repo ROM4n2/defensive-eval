@@ -2,14 +2,14 @@
 
 The companion **local** repository `dfs-benchmarks` contains the original public
 tree. The initial commit is `7b641c4917a7a33b2c0e792552d928e15e637618`.
-The evaluator pins the [manifest](SHA256SUMS) SHA-256:
-`d6954372bf1516381275e067d42feff27679a245e66f26e18366d61b7e30fec5`.
+The v3 refresh replaces only DFS CLI with 4.5.0 (f319e41); Skills 4.3.0 and Pi 1.10.0 stay fixed. The evaluator pins the [manifest](SHA256SUMS) SHA-256:
+`6191c13494186ecf936de7e2e676a48d6c86afd9b7bb76e1fef52e82599fbdf8`.
 No remote, private tasks or model credentials are required.
 
 From the evaluator checkout, with the asset repository as a sibling:
 
 ```sh
-go run -mod=readonly . load-benchmarks ../dfs-benchmarks/benchmarks ../benchmarks-verified-7b641c4
+go run -mod=readonly . load-benchmarks ../dfs-benchmarks/benchmarks ../benchmarks-v3-cli450
 ```
 
 Supply the actual source directory if the repositories are not siblings. The
