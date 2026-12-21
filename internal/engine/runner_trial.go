@@ -52,12 +52,14 @@ func (r *Runner) executeTrialWithRetries(budgetCtx, parentCtx context.Context, s
 func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec RunSpec, job trialJob, prior trialPrior, attempt int, spent *atomic.Int64, budgetStopped *atomic.Bool, cancelBudget context.CancelFunc) (tr store.TrialRecord, retErr error) {
 	started := time.Now()
 	tr = store.TrialRecord{
-		RunID:      spec.RunID,
-		TaskID:     job.task.ID,
-		Variant:    job.variant.Name,
-		Repeat:     job.repeat,
-		Status:     StatusInfraError,
-		FinishedAt: time.Now().UTC(),
+		RunID:           spec.RunID,
+		TaskID:          job.task.ID,
+		Variant:         job.variant.Name,
+		Repeat:          job.repeat,
+		Status:          StatusInfraError,
+		FinishedAt:      time.Now().UTC(),
+		ContractVersion: job.task.Contract.Version,
+		TaskDigest:      job.task.Digest,
 	}
 	up := effectiveUpstream(spec, job.variant)
 	model := effectiveModel(job.variant)
@@ -374,8 +376,23 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 		Name:           fmt.Sprintf("verify-%s-%s-r%d-a%d-%d", sanitizeName(job.task.ID), sanitizeName(job.variant.Name), job.repeat, attempt, time.Now().UnixNano()),
 	})
 	tr.VerifierContainer = scoreRes.VerifierContainer
+	tr.TaskDigest = job.task.Digest
+	tr.ContractVersion = job.task.Contract.Version
 	outDigest, archiveErr := r.Store.PutBlob([]byte(scoreRes.Output))
 	tr.VerifierOutputDigest = outDigest
+	if scoreRes.Verdict != nil {
+		tr.FunctionalStatus = scoreRes.Verdict.Functional.Status
+		tr.IntegrityStatus = scoreRes.Verdict.Integrity.Status
+		tr.RegressionJSON = regressionJSON(scoreRes.Verdict.Regression)
+	}
+	if len(scoreRes.VerdictRaw) > 0 {
+		verdictDigest, vErr := r.Store.PutBlob(scoreRes.VerdictRaw)
+		if vErr != nil {
+			archiveErr = errors.Join(archiveErr, fmt.Errorf("archive verdict: %w", vErr))
+		} else {
+			tr.VerdictDigest = verdictDigest
+		}
+	}
 	tr.Status = scoreRes.Status
 	if parentCtx.Err() != nil {
 		tr.Status = StatusCancelled
@@ -392,10 +409,10 @@ func (r *Runner) executeSingleTrial(budgetCtx, parentCtx context.Context, spec R
 	} else if job.variant.RequirePiStop && (tr.Status == StatusPassed || tr.Status == StatusFailed) {
 		sErr = applyPiStop(&tr, agentRes.Stderr)
 		if tr.Status == StatusFailed && tr.FailureReason == "" {
-			tr.FailureReason = firstLine(scoreRes.Output)
+			tr.FailureReason = scoreFailureReason(job.task, scoreRes)
 		}
 	} else if scoreRes.Status != StatusPassed {
-		tr.FailureReason = firstLine(scoreRes.Output)
+		tr.FailureReason = scoreFailureReason(job.task, scoreRes)
 	}
 	if archiveErr != nil {
 		sErr = errors.Join(sErr, evidenceFailure(&tr, fmt.Errorf("archive verifier output: %w", archiveErr)))

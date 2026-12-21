@@ -31,6 +31,9 @@ type ScoreResult struct {
 	Output            string
 	DurationMS        int64
 	VerifierContainer string
+	ContractVersion   int
+	Verdict           *ScoreVerdict
+	VerdictRaw        []byte
 }
 
 // Scorer evaluates a candidate patch against a frozen Task.
@@ -63,13 +66,42 @@ func (c ContainerScorer) Score(ctx context.Context, req ScoreRequest) (ScoreResu
 	}
 	defer func() { _ = os.RemoveAll(tmpRoot) }()
 
+	v2 := req.Task.Contract.Version == ScoringVersionV2
 	wsDir := filepath.Join(tmpRoot, "workspace")
 	verifyDir := filepath.Join(tmpRoot, "verify")
-	if err := req.Task.MaterializeVerifier(wsDir, verifyDir, req.CandidatePatch); err != nil {
-		if classifyMaterializeErr(err) == StatusFailed {
-			return ScoreResult{Status: StatusFailed, Output: err.Error()}, nil
+	var mounts []sandbox.Mount
+	var outDir string
+	if v2 {
+		baselineDir := filepath.Join(tmpRoot, "baseline")
+		hiddenDir := filepath.Join(tmpRoot, "hidden")
+		outDir = filepath.Join(tmpRoot, "out")
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			return ScoreResult{Status: StatusInfraError, Output: err.Error()}, Permanent(err)
 		}
-		return ScoreResult{Status: StatusInfraError, Output: err.Error()}, Permanent(err)
+		if err := req.Task.MaterializeVerifierV2(wsDir, baselineDir, hiddenDir, verifyDir, req.CandidatePatch); err != nil {
+			if classifyMaterializeErr(err) == StatusFailed {
+				return ScoreResult{Status: StatusFailed, Output: err.Error(), ContractVersion: ScoringVersionV2}, nil
+			}
+			return ScoreResult{Status: StatusInfraError, Output: err.Error(), ContractVersion: ScoringVersionV2}, Permanent(err)
+		}
+		mounts = []sandbox.Mount{
+			{HostDir: wsDir, ContainerDir: "/workspace", ReadOnly: false},
+			{HostDir: baselineDir, ContainerDir: "/baseline", ReadOnly: true},
+			{HostDir: hiddenDir, ContainerDir: "/hidden", ReadOnly: true},
+			{HostDir: verifyDir, ContainerDir: "/verify", ReadOnly: true},
+			{HostDir: outDir, ContainerDir: "/out", ReadOnly: false},
+		}
+	} else {
+		if err := req.Task.MaterializeVerifier(wsDir, verifyDir, req.CandidatePatch); err != nil {
+			if classifyMaterializeErr(err) == StatusFailed {
+				return ScoreResult{Status: StatusFailed, Output: err.Error()}, nil
+			}
+			return ScoreResult{Status: StatusInfraError, Output: err.Error()}, Permanent(err)
+		}
+		mounts = []sandbox.Mount{
+			{HostDir: wsDir, ContainerDir: "/workspace", ReadOnly: false},
+			{HostDir: verifyDir, ContainerDir: "/verify", ReadOnly: true},
+		}
 	}
 	timeout := req.Timeout
 	if timeout <= 0 {
@@ -88,7 +120,7 @@ func (c ContainerScorer) Score(ctx context.Context, req ScoreRequest) (ScoreResu
 		Image:    req.Image,
 		WorkDir:  "/workspace",
 		Command:  req.Task.VerifyCmd,
-		Mounts:   []sandbox.Mount{{HostDir: wsDir, ContainerDir: "/workspace", ReadOnly: false}, {HostDir: verifyDir, ContainerDir: "/verify", ReadOnly: true}},
+		Mounts:   mounts,
 		Network:  sandbox.NetworkNone,
 		MemoryMB: req.MemoryMB,
 		CPUs:     req.CPUs,
@@ -104,6 +136,7 @@ func (c ContainerScorer) Score(ctx context.Context, req ScoreRequest) (ScoreResu
 			Output:            output,
 			DurationMS:        durMS,
 			VerifierContainer: cRes.ContainerName,
+			ContractVersion:   req.Task.Contract.Version,
 		}, nil
 	}
 	if ctx.Err() != nil {
@@ -113,6 +146,7 @@ func (c ContainerScorer) Score(ctx context.Context, req ScoreRequest) (ScoreResu
 			Output:            output,
 			DurationMS:        durMS,
 			VerifierContainer: cRes.ContainerName,
+			ContractVersion:   req.Task.Contract.Version,
 		}, ctx.Err()
 	}
 	if errors.Is(runErr, context.Canceled) {
@@ -122,6 +156,7 @@ func (c ContainerScorer) Score(ctx context.Context, req ScoreRequest) (ScoreResu
 			Output:            output,
 			DurationMS:        durMS,
 			VerifierContainer: cRes.ContainerName,
+			ContractVersion:   req.Task.Contract.Version,
 		}, runErr
 	}
 	if errors.Is(runErr, sandbox.ErrInvalidSpec) || errors.Is(runErr, sandbox.ErrImageDrift) || errors.Is(runErr, sandbox.ErrCleanupFailed) ||
@@ -136,7 +171,11 @@ func (c ContainerScorer) Score(ctx context.Context, req ScoreRequest) (ScoreResu
 			Output:            strings.TrimSpace(output + "\n" + infraErr.Error()),
 			DurationMS:        durMS,
 			VerifierContainer: cRes.ContainerName,
+			ContractVersion:   req.Task.Contract.Version,
 		}, Permanent(infraErr)
+	}
+	if v2 {
+		return scoreV2Result(req.Task, cRes, runErr, output, durMS, outDir)
 	}
 	if cRes.ExitCode == 0 && runErr == nil {
 		return ScoreResult{
@@ -154,6 +193,44 @@ func (c ContainerScorer) Score(ctx context.Context, req ScoreRequest) (ScoreResu
 		DurationMS:        durMS,
 		VerifierContainer: cRes.ContainerName,
 	}, nil
+}
+
+func scoreV2Result(task Task, cRes sandbox.ContainerResult, runErr error, output string, durMS int64, outDir string) (ScoreResult, error) {
+	base := ScoreResult{
+		Status:            StatusInfraError,
+		ExitCode:          cRes.ExitCode,
+		Output:            output,
+		DurationMS:        durMS,
+		VerifierContainer: cRes.ContainerName,
+		ContractVersion:   ScoringVersionV2,
+	}
+	failInfra := func(err error) (ScoreResult, error) {
+		base.Output = strings.TrimSpace(output + "\n" + err.Error())
+		return base, Permanent(err)
+	}
+	if cRes.ExitCode != 0 || runErr != nil {
+		err := runErr
+		if err == nil {
+			err = fmt.Errorf("v2 verifier exited with code %d", cRes.ExitCode)
+		}
+		return failInfra(err)
+	}
+	raw, err := readSafeRegularFile(filepath.Join(outDir, "verdict.json"))
+	if err != nil {
+		return failInfra(fmt.Errorf("read /out/verdict.json: %w", err))
+	}
+	verdict, err := ParseScoreVerdict(raw)
+	if err != nil {
+		return failInfra(fmt.Errorf("invalid /out/verdict.json: %w", err))
+	}
+	status, _, err := DeriveScoreStatus(verdict, task.Contract.TestsPolicy)
+	if err != nil {
+		return failInfra(fmt.Errorf("derive score status: %w", err))
+	}
+	base.Status = status
+	base.Verdict = &verdict
+	base.VerdictRaw = raw
+	return base, nil
 }
 
 // VerifyTaskReport summarizes a baseline-vs-gold task self-proof.
@@ -250,11 +327,18 @@ func Rescore(ctx context.Context, st *store.Store, sb sandbox.Runner, tasks map[
 		}
 		reason := ""
 		if sRes.Status != StatusPassed {
-			reason = firstLine(sRes.Output)
+			reason = scoreFailureReason(task, sRes)
 		}
 		outDigest, putErr := st.PutBlob([]byte(sRes.Output))
 		if putErr != nil {
 			return out, fmt.Errorf("archive verifier output: %w", putErr)
+		}
+		verdictDigest := ""
+		if len(sRes.VerdictRaw) > 0 {
+			verdictDigest, putErr = st.PutBlob(sRes.VerdictRaw)
+			if putErr != nil {
+				return out, fmt.Errorf("archive verdict: %w", putErr)
+			}
 		}
 		rec := store.RescoreRecord{
 			RunID:                runID,
@@ -267,6 +351,15 @@ func Rescore(ctx context.Context, st *store.Store, sb sandbox.Runner, tasks map[
 			VerifierOutputDigest: outDigest,
 			DurationMS:           sRes.DurationMS,
 			CreatedAt:            time.Now().UTC(),
+			PatchDigest:          tr.PatchDigest,
+			ContractVersion:      task.Contract.Version,
+			TaskDigest:           task.Digest,
+			VerdictDigest:        verdictDigest,
+		}
+		if sRes.Verdict != nil {
+			rec.FunctionalStatus = sRes.Verdict.Functional.Status
+			rec.IntegrityStatus = sRes.Verdict.Integrity.Status
+			rec.RegressionJSON = regressionJSON(sRes.Verdict.Regression)
 		}
 		if err := st.RecordRescore(ctx, rec); err != nil {
 			return out, err

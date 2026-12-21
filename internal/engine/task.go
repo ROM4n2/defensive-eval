@@ -29,6 +29,8 @@ type Task struct {
 	Digest         string
 	WorkspaceExec  map[string]bool
 	HiddenExec     map[string]bool
+	Contract       ScoringContract
+	ScoringRaw     []byte
 }
 
 func isSafeRelPath(p string) bool {
@@ -229,6 +231,22 @@ func LoadTask(dir string) (Task, error) {
 		}
 	}
 
+	var contract ScoringContract
+	var scoringRaw []byte
+	scoringPath := filepath.Join(absDir, "scoring.json")
+	if _, sStatErr := os.Lstat(scoringPath); sStatErr == nil {
+		scoringRaw, err = readSafeRegularFile(scoringPath)
+		if err != nil {
+			return Task{}, Permanent(fmt.Errorf("%w: read scoring.json: %v", ErrTaskInvalid, err))
+		}
+		contract, err = parseScoringContract(scoringRaw)
+		if err != nil {
+			return Task{}, Permanent(fmt.Errorf("%w: scoring.json: %v", ErrTaskInvalid, err))
+		}
+	} else if !errors.Is(sStatErr, os.ErrNotExist) {
+		return Task{}, Permanent(fmt.Errorf("%w: stat scoring.json: %v", ErrTaskInvalid, sStatErr))
+	}
+
 	t := Task{
 		ID:             filepath.Base(absDir),
 		Dir:            absDir,
@@ -241,6 +259,8 @@ func LoadTask(dir string) (Task, error) {
 		HiddenExec:     hiddenExec,
 		VerifyFiles:    map[string][]byte{verifyEntry: verifyData},
 		GoldPatch:      goldPatch,
+		Contract:       contract,
+		ScoringRaw:     scoringRaw,
 	}
 	t.Digest = computeTaskDigest(t)
 	return t, nil
@@ -272,6 +292,9 @@ func computeTaskDigest(t Task) string {
 	writeMap("hidden", t.HiddenFiles, t.HiddenExec)
 	writeMap("verify", t.VerifyFiles, nil)
 	writeSection("gold", t.GoldPatch)
+	if t.ScoringRaw != nil {
+		writeSection("scoring", t.ScoringRaw)
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -309,4 +332,43 @@ func (t Task) MaterializeVerifier(workspaceDir, verifyDir string, candidatePatch
 		}
 	}
 	return writeFrozenMapModes(verifyDir, t.VerifyFiles, nil, 0o755)
+}
+
+// MaterializeVerifierV2 materializes the v2 isolation layout: a patched workspace,
+// a pristine baseline, hidden tests in a separate directory (never in workspace),
+// and the read-only verify script directory.
+func (t Task) MaterializeVerifierV2(workspaceDir, baselineDir, hiddenDir, verifyDir string, candidatePatch []byte) error {
+	wsExec := t.WorkspaceExec
+	if wsExec == nil {
+		wsExec = map[string]bool{}
+	}
+	if err := writeFrozenMapModes(baselineDir, t.WorkspaceFiles, wsExec, 0o644); err != nil {
+		return err
+	}
+	if err := writeFrozenMapModes(workspaceDir, t.WorkspaceFiles, wsExec, 0o644); err != nil {
+		return err
+	}
+	if len(candidatePatch) > 0 {
+		if err := sandbox.ApplyPatch(workspaceDir, candidatePatch); err != nil {
+			return fmt.Errorf("apply candidate.patch: %w", err)
+		}
+	}
+	hExec := t.HiddenExec
+	if hExec == nil {
+		hExec = map[string]bool{}
+	}
+	if err := writeFrozenMapModes(hiddenDir, t.HiddenFiles, hExec, 0o644); err != nil {
+		return err
+	}
+	if err := writeFrozenMapModes(verifyDir, t.VerifyFiles, nil, 0o755); err != nil {
+		return err
+	}
+	if len(t.ScoringRaw) > 0 {
+		scoringPath := filepath.Join(verifyDir, "scoring.json")
+		if err := os.WriteFile(scoringPath, t.ScoringRaw, 0o644); err != nil {
+			return err
+		}
+		return os.Chmod(scoringPath, 0o644)
+	}
+	return nil
 }
