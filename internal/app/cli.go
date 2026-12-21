@@ -464,8 +464,10 @@ func cmdRescore(args []string, deps Deps) error {
 	fs.SetOutput(deps.Stderr)
 	scorerName := fs.String("scorer", "rescore", "scorer label")
 	storeDir := fs.String("store", "", "override store directory")
+	taskFilter := fs.String("task", "", "only rescore this task id")
+	variant := fs.String("variant", "", "only rescore this variant")
 	jsonOut := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"scorer": true, "store": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"scorer": true, "store": true, "task": true, "variant": true})); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
@@ -508,6 +510,8 @@ func cmdRescore(args []string, deps Deps) error {
 		ScorerName: *scorerName,
 		Image:      cfg.Image,
 		Timeout:    verifyDur,
+		TaskFilter: *taskFilter,
+		Variant:    *variant,
 	})
 	if err != nil {
 		return err

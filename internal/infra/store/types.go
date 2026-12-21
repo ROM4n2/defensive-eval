@@ -31,6 +31,12 @@ type TrialRecord struct {
 	AgentContainer       string
 	VerifierContainer    string
 	FinishedAt           time.Time
+	ContractVersion      int
+	TaskDigest           string
+	FunctionalStatus     string
+	IntegrityStatus      string
+	RegressionJSON       string
+	VerdictDigest        string
 }
 
 // ChargeRow captures a single metered upstream LLM call belonging to a trial.
@@ -68,6 +74,13 @@ type RescoreRecord struct {
 	VerifierOutputDigest string
 	DurationMS           int64
 	CreatedAt            time.Time
+	PatchDigest          string
+	ContractVersion      int
+	TaskDigest           string
+	FunctionalStatus     string
+	IntegrityStatus      string
+	RegressionJSON       string
+	VerdictDigest        string
 }
 
 // RunSnapshot contains the full persisted state for a single evaluation run.

@@ -16,7 +16,7 @@ import (
 
 const (
 	appID         = 1145459526
-	schemaVersion = 1
+	schemaVersion = 2
 )
 
 const schemaSQL = `
@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS trials (
 	agent_container        TEXT NOT NULL DEFAULT '',
 	verifier_container     TEXT NOT NULL DEFAULT '',
 	finished_at            TEXT NOT NULL,
+	contract_version       INTEGER NOT NULL DEFAULT 0,
+	task_digest            TEXT NOT NULL DEFAULT '',
+	functional_status      TEXT NOT NULL DEFAULT '',
+	integrity_status       TEXT NOT NULL DEFAULT '',
+	regression_json        TEXT NOT NULL DEFAULT '',
+	verdict_digest         TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (run_id, task_id, variant, repeat)
 ) STRICT;
 
@@ -88,18 +94,42 @@ CREATE TABLE IF NOT EXISTS rescores (
 	failure_reason         TEXT NOT NULL DEFAULT '',
 	verifier_output_digest TEXT NOT NULL DEFAULT '',
 	duration_ms            INTEGER NOT NULL DEFAULT 0 CHECK(duration_ms >= 0),
-	created_at             TEXT NOT NULL
+	created_at             TEXT NOT NULL,
+	patch_digest           TEXT NOT NULL DEFAULT '',
+	contract_version       INTEGER NOT NULL DEFAULT 0,
+	task_digest            TEXT NOT NULL DEFAULT '',
+	functional_status      TEXT NOT NULL DEFAULT '',
+	integrity_status       TEXT NOT NULL DEFAULT '',
+	regression_json        TEXT NOT NULL DEFAULT '',
+	verdict_digest         TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_rescores_trial ON rescores(run_id, task_id, variant, repeat);
 `
 
+var migrateV1ToV2SQL = []string{
+	`ALTER TABLE trials ADD COLUMN contract_version INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE trials ADD COLUMN task_digest TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE trials ADD COLUMN functional_status TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE trials ADD COLUMN integrity_status TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE trials ADD COLUMN regression_json TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE trials ADD COLUMN verdict_digest TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE rescores ADD COLUMN patch_digest TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE rescores ADD COLUMN contract_version INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE rescores ADD COLUMN task_digest TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE rescores ADD COLUMN functional_status TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE rescores ADD COLUMN integrity_status TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE rescores ADD COLUMN regression_json TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE rescores ADD COLUMN verdict_digest TEXT NOT NULL DEFAULT ''`,
+}
+
 // Store owns the SQLite WAL ledger and content-addressed blob directory.
 type Store struct {
-	root    string
-	owner   *os.File
-	writeDB *sql.DB
-	readDB  *sql.DB
+	root      string
+	owner     *os.File
+	writeDB   *sql.DB
+	readDB    *sql.DB
+	schemaVer int
 }
 
 // Open opens or initializes a read-write store protected by an exclusive writer lock.
@@ -169,6 +199,7 @@ func openStore(dir string, writable bool) (*Store, error) {
 		if err = initOrVerifySchema(s.writeDB); err != nil {
 			return nil, err
 		}
+		s.schemaVer = schemaVersion
 	} else {
 		if _, statErr := os.Stat(dbPath); statErr != nil {
 			return nil, fmt.Errorf("%w: %s", ErrNotFound, dbPath)
@@ -183,6 +214,13 @@ func openStore(dir string, writable bool) (*Store, error) {
 	s.readDB.SetMaxOpenConns(4)
 	if err = s.readDB.Ping(); err != nil {
 		return nil, err
+	}
+	if !writable {
+		var ver int
+		if err = s.readDB.QueryRow("PRAGMA user_version").Scan(&ver); err != nil {
+			return nil, err
+		}
+		s.schemaVer = ver
 	}
 	return s, nil
 }
@@ -239,10 +277,29 @@ func initOrVerifySchema(db *sql.DB) error {
 		}
 		return tx.Commit()
 	}
-	if curApp != appID || curVer != schemaVersion {
+	if curApp != appID {
 		return fmt.Errorf("incompatible store schema (app_id=%d version=%d)", curApp, curVer)
 	}
-	return nil
+	if curVer == schemaVersion {
+		return nil
+	}
+	if curVer != 1 {
+		return fmt.Errorf("incompatible store schema (app_id=%d version=%d)", curApp, curVer)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, stmt := range migrateV1ToV2SQL {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate v1->v2: %w", err)
+		}
+	}
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Root returns the absolute store directory path.
@@ -332,8 +389,10 @@ func (s *Store) RecordTrial(ctx context.Context, t TrialRecord) error {
 INSERT INTO trials (
 	run_id, task_id, variant, repeat, status, failure_reason, duration_ms,
 	cost_nano_usd, cost_unknown, patch_digest, verifier_output_digest,
-	env_audit_json, agent_container, verifier_container, finished_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	env_audit_json, agent_container, verifier_container, finished_at,
+	contract_version, task_digest, functional_status, integrity_status,
+	regression_json, verdict_digest
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(run_id, task_id, variant, repeat) DO UPDATE SET
 	status = excluded.status,
 	failure_reason = excluded.failure_reason,
@@ -345,11 +404,19 @@ ON CONFLICT(run_id, task_id, variant, repeat) DO UPDATE SET
 	env_audit_json = excluded.env_audit_json,
 	agent_container = excluded.agent_container,
 	verifier_container = excluded.verifier_container,
-	finished_at = excluded.finished_at`,
+	finished_at = excluded.finished_at,
+	contract_version = excluded.contract_version,
+	task_digest = excluded.task_digest,
+	functional_status = excluded.functional_status,
+	integrity_status = excluded.integrity_status,
+	regression_json = excluded.regression_json,
+	verdict_digest = excluded.verdict_digest`,
 		t.RunID, t.TaskID, t.Variant, t.Repeat, t.Status, t.FailureReason, t.DurationMS,
 		t.CostNanoUSD, costUnknown, t.PatchDigest, t.VerifierOutputDigest,
 		t.EnvAuditJSON, t.AgentContainer, t.VerifierContainer,
 		t.FinishedAt.UTC().Format(time.RFC3339Nano),
+		t.ContractVersion, t.TaskDigest, t.FunctionalStatus, t.IntegrityStatus,
+		t.RegressionJSON, t.VerdictDigest,
 	)
 	if err != nil {
 		return err
@@ -407,10 +474,14 @@ func (s *Store) RecordRescore(ctx context.Context, r RescoreRecord) error {
 	_, err := s.writeDB.ExecContext(ctx, `
 INSERT INTO rescores (
 	run_id, task_id, variant, repeat, scorer_name, status, failure_reason,
-	verifier_output_digest, duration_ms, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	verifier_output_digest, duration_ms, created_at,
+	patch_digest, contract_version, task_digest, functional_status,
+	integrity_status, regression_json, verdict_digest
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.RunID, r.TaskID, r.Variant, r.Repeat, r.ScorerName, r.Status, r.FailureReason,
 		r.VerifierOutputDigest, r.DurationMS, r.CreatedAt.UTC().Format(time.RFC3339Nano),
+		r.PatchDigest, r.ContractVersion, r.TaskDigest, r.FunctionalStatus,
+		r.IntegrityStatus, r.RegressionJSON, r.VerdictDigest,
 	)
 	return err
 }
@@ -445,11 +516,15 @@ FROM runs WHERE id = ?`, runID).Scan(
 	snap.Run.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
 	snap.Run.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
 
-	// Load trials.
+	// Load trials. v1 stores lack the v2 columns; read them only when present.
+	trialV2Select := ""
+	if s.schemaVer >= 2 {
+		trialV2Select = `, contract_version, task_digest, functional_status, integrity_status, regression_json, verdict_digest`
+	}
 	tRows, err := tx.QueryContext(ctx, `
 SELECT run_id, task_id, variant, repeat, status, failure_reason, duration_ms,
 	cost_nano_usd, cost_unknown, patch_digest, verifier_output_digest,
-	env_audit_json, agent_container, verifier_container, finished_at
+	env_audit_json, agent_container, verifier_container, finished_at`+trialV2Select+`
 FROM trials WHERE run_id = ? ORDER BY task_id, variant, repeat`, runID)
 	if err != nil {
 		return snap, err
@@ -460,11 +535,18 @@ FROM trials WHERE run_id = ? ORDER BY task_id, variant, repeat`, runID)
 		var cost sql.NullInt64
 		var unknownInt int
 		var finStr string
-		if err := tRows.Scan(
+		dest := []any{
 			&tr.RunID, &tr.TaskID, &tr.Variant, &tr.Repeat, &tr.Status, &tr.FailureReason,
 			&tr.DurationMS, &cost, &unknownInt, &tr.PatchDigest, &tr.VerifierOutputDigest,
 			&tr.EnvAuditJSON, &tr.AgentContainer, &tr.VerifierContainer, &finStr,
-		); err != nil {
+		}
+		if s.schemaVer >= 2 {
+			dest = append(dest,
+				&tr.ContractVersion, &tr.TaskDigest, &tr.FunctionalStatus, &tr.IntegrityStatus,
+				&tr.RegressionJSON, &tr.VerdictDigest,
+			)
+		}
+		if err := tRows.Scan(dest...); err != nil {
 			return snap, err
 		}
 		if cost.Valid {
@@ -512,9 +594,13 @@ FROM charges WHERE run_id = ? ORDER BY task_id, variant, repeat, local_request_i
 	}
 
 	// Load rescores.
+	rescoreV2Select := ""
+	if s.schemaVer >= 2 {
+		rescoreV2Select = `, patch_digest, contract_version, task_digest, functional_status, integrity_status, regression_json, verdict_digest`
+	}
 	rRows, err := tx.QueryContext(ctx, `
 SELECT id, run_id, task_id, variant, repeat, scorer_name, status, failure_reason,
-	verifier_output_digest, duration_ms, created_at
+	verifier_output_digest, duration_ms, created_at`+rescoreV2Select+`
 FROM rescores WHERE run_id = ? ORDER BY id`, runID)
 	if err != nil {
 		return snap, err
@@ -523,10 +609,17 @@ FROM rescores WHERE run_id = ? ORDER BY id`, runID)
 	for rRows.Next() {
 		var rc RescoreRecord
 		var cStr string
-		if err := rRows.Scan(
+		dest := []any{
 			&rc.ID, &rc.RunID, &rc.TaskID, &rc.Variant, &rc.Repeat, &rc.ScorerName,
 			&rc.Status, &rc.FailureReason, &rc.VerifierOutputDigest, &rc.DurationMS, &cStr,
-		); err != nil {
+		}
+		if s.schemaVer >= 2 {
+			dest = append(dest,
+				&rc.PatchDigest, &rc.ContractVersion, &rc.TaskDigest, &rc.FunctionalStatus,
+				&rc.IntegrityStatus, &rc.RegressionJSON, &rc.VerdictDigest,
+			)
+		}
+		if err := rRows.Scan(dest...); err != nil {
 			return snap, err
 		}
 		rc.CreatedAt, _ = time.Parse(time.RFC3339Nano, cStr)
