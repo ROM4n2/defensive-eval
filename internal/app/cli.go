@@ -317,6 +317,7 @@ func cmdRun(args []string, deps Deps) error {
 			"passed_trials":       report.PassedTrials,
 			"failed_trials":       report.FailedTrials,
 			"error_trials":        report.ErrorTrials,
+			"missing_trials":      report.MissingTrials,
 			"total_cost_usd":      meter.FormatNanoUSD(report.TotalCostNanoUSD),
 			"unknown_cost_trials": report.UnknownCostTrials,
 			"budget_stopped":      report.BudgetStopped,
@@ -573,7 +574,7 @@ func loadVariants(cfg EvalConfig) ([]engine.VariantSpec, string, error) {
 	out := make([]engine.VariantSpec, 0, len(cfg.Variants))
 	firstProto := ""
 	for _, vc := range cfg.Variants {
-		agent, err := LoadAgent(vc.Agent, cfg.BaseDir)
+		agent, err := loadAgent(vc.Agent, cfg.BaseDir, vc)
 		if err != nil {
 			return nil, "", err
 		}
@@ -608,10 +609,10 @@ func loadVariants(cfg EvalConfig) ([]engine.VariantSpec, string, error) {
 
 func printVariantTable(w io.Writer, rows []engine.VariantSummary) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "VARIANT\tPASS\tFAIL\tERR\tRATE\tCOST")
+	fmt.Fprintln(tw, "VARIANT\tPASS\tFAIL\tERR\tMISS\tRATE\tCOST")
 	for _, r := range rows {
-		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d%%\t$%s\n",
-			r.Variant, r.Passed, r.Failed, r.Errors, r.PassRatePct, meter.FormatNanoUSD(r.TotalCostNano))
+		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%d%%\t$%s\n",
+			r.Variant, r.Passed, r.Failed, r.Errors, r.Missing, r.PassRatePct, meter.FormatNanoUSD(r.TotalCostNano))
 	}
 	_ = tw.Flush()
 }

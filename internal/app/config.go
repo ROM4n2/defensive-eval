@@ -235,6 +235,10 @@ func (c EvalConfig) parsePriceOverrides() (meter.PriceTable, error) {
 // LoadAgent resolves an AgentSpec from (1) explicit YAML file path,
 // (2) local <baseDir>/agents/<name>.yaml override, or (3) embedded defaults.
 func LoadAgent(ref, baseDir string) (engine.AgentSpec, error) {
+	return loadAgent(ref, baseDir, VariantConfig{})
+}
+
+func loadAgent(ref, baseDir string, variant VariantConfig) (engine.AgentSpec, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return engine.AgentSpec{}, errors.New("agent reference is empty")
@@ -265,7 +269,24 @@ func LoadAgent(ref, baseDir string) (engine.AgentSpec, error) {
 	if err != nil {
 		return engine.AgentSpec{}, fmt.Errorf("unknown agent %q (not found locally or in built-ins)", ref)
 	}
-	return decodeAgentSpec(raw, "embedded:"+embeddedPath)
+	agent, err := decodeAgentSpec(raw, "embedded:"+embeddedPath)
+	if err != nil || ref != "pi" {
+		return agent, err
+	}
+	// Only the bundled Pi adapter owns these flags. Local agent specs are self-contained.
+	if strings.TrimSpace(variant.Overlay) == "" {
+		if variant.RequirePiStop {
+			return engine.AgentSpec{}, fmt.Errorf("Pi Stop requires an overlay")
+		}
+		agent.Command = append(agent.Command, "--no-skills")
+	} else {
+		agent.Command = append(agent.Command, "--skill", "{{OVERLAY_DIR}}/skills", "--append-system-prompt", "{{OVERLAY_DIR}}/AGENTS.md")
+		if variant.RequirePiStop {
+			agent.Command = append(agent.Command, "-e", "{{OVERLAY_DIR}}/pylib/dfs_cli/data/hooks/pi-stop.ts")
+		}
+	}
+	agent.Command = append(agent.Command, "--", "{{PROMPT}}")
+	return agent, nil
 }
 
 func decodeAgentSpec(raw []byte, label string) (engine.AgentSpec, error) {

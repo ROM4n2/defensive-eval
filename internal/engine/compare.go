@@ -13,6 +13,7 @@ type VariantSummary struct {
 	Passed          int    `json:"passed"`
 	Failed          int    `json:"failed"`
 	Errors          int    `json:"errors"`
+	Missing         int    `json:"missing"`
 	PassRatePct     int    `json:"pass_rate_pct"`
 	TotalCostNano   int64  `json:"total_cost_nano_usd"`
 	TotalDurationMS int64  `json:"total_duration_ms"`
@@ -32,12 +33,13 @@ func SummarizeVariants(snap store.RunSnapshot) []VariantSummary {
 		if tr.CostNanoUSD != nil {
 			vs.TotalCostNano += *tr.CostNanoUSD
 		}
-		switch tr.Status {
-		case StatusPassed:
+		if tr.Status == StatusPassed {
 			vs.Passed++
-		case StatusFailed:
+		} else if tr.Status == StatusMissing {
+			vs.Missing++
+		} else if comparableTrialStatus(tr.Status) {
 			vs.Failed++
-		default:
+		} else {
 			vs.Errors++
 		}
 	}
@@ -50,7 +52,10 @@ func SummarizeVariants(snap store.RunSnapshot) []VariantSummary {
 	for _, k := range keys {
 		vs := byVar[k]
 		if vs.Total > 0 {
-			vs.PassRatePct = (vs.Passed * 100) / vs.Total
+			valid := vs.Passed + vs.Failed
+			if valid > 0 {
+				vs.PassRatePct = (vs.Passed * 100) / valid
+			}
 		}
 		out = append(out, *vs)
 	}
@@ -64,7 +69,7 @@ type PairedCell struct {
 	Repeat        int    `json:"repeat"`
 	StatusA       string `json:"status_a"`
 	StatusB       string `json:"status_b"`
-	Outcome       string `json:"outcome"` // "win_b" | "win_a" | "tie_pass" | "tie_fail"
+	Outcome       string `json:"outcome"` // "win_b" | "win_a" | "tie_pass" | "tie_fail" | "excluded"
 	CostDeltaNano int64  `json:"cost_delta_nano_usd"`
 }
 
@@ -115,22 +120,24 @@ func Compare(a, b store.RunSnapshot) CompareReport {
 		if !ok {
 			continue
 		}
-		passA := ta.Status == StatusPassed
-		passB := tb.Status == StatusPassed
-		outcome := "tie_fail"
-		switch {
-		case passA && passB:
-			outcome = "tie_pass"
-			rep.Ties++
-		case !passA && !passB:
-			outcome = "tie_fail"
-			rep.Ties++
-		case passB && !passA:
-			outcome = "win_b"
-			rep.WinsB++
-		default:
-			outcome = "win_a"
-			rep.WinsA++
+		outcome := "excluded"
+		if comparableTrialStatus(ta.Status) && comparableTrialStatus(tb.Status) {
+			passA := ta.Status == StatusPassed
+			passB := tb.Status == StatusPassed
+			switch {
+			case passA && passB:
+				outcome = "tie_pass"
+				rep.Ties++
+			case !passA && !passB:
+				outcome = "tie_fail"
+				rep.Ties++
+			case passB && !passA:
+				outcome = "win_b"
+				rep.WinsB++
+			default:
+				outcome = "win_a"
+				rep.WinsA++
+			}
 		}
 		var costA, costB int64
 		if ta.CostNanoUSD != nil {
@@ -171,6 +178,15 @@ func Compare(a, b store.RunSnapshot) CompareReport {
 		return 0
 	})
 	return rep
+}
+
+func comparableTrialStatus(status string) bool {
+	switch status {
+	case StatusPassed, StatusFailed, StatusTimeout, StatusBudgetExceeded, StatusGateBlocked:
+		return true
+	default:
+		return false
+	}
 }
 
 // InspectedTrial bundles a trial record with its per-request charges and rescore verdicts.

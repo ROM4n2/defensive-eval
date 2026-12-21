@@ -69,7 +69,7 @@ func applyPiStop(tr *store.TrialRecord, stderr string) error {
 	case "pass":
 		return nil
 	case "blocked":
-		tr.Status = StatusFailed
+		tr.Status = StatusGateBlocked
 		tr.FailureReason = "GATE_BLOCKED: Pi Stop blocked delivery"
 		return nil
 	default:

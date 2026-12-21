@@ -85,6 +85,7 @@ type RunSummaryRow struct {
 	PassedTrials      int
 	FailedTrials      int
 	ErrorTrials       int
+	MissingTrials     int
 	TotalCostNanoUSD  int64
 	UnknownCostTrials int
 }

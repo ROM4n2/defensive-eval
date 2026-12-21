@@ -112,6 +112,24 @@ func findMountHost(spec sandbox.ContainerSpec, contDir string) string {
 	return ""
 }
 
+func TestLoadOverlayPreservesDFSCLIExecutableOnWindows(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bin", "dfs-cli")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overlay, err := LoadOverlay("fixture", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !overlay.Exec["bin/dfs-cli"] {
+		t.Fatal("known DFS CLI entry lost executable semantics on a host without Unix mode bits")
+	}
+}
+
 func TestAdversarialIsolationAndZeroGoExtensibility(t *testing.T) {
 	taskDir := filepath.Join(t.TempDir(), "go-task")
 	task := createSampleTask(t, taskDir)
@@ -386,8 +404,19 @@ func TestBudgetCutoffAndResumeIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run 1: %v", err)
 	}
-	if !rep1.BudgetStopped || rep1.Run.Status != "budget_stopped" || rep1.PassedTrials != 0 || rep1.TotalCostNanoUSD != 1_000_000 {
+	if !rep1.BudgetStopped || rep1.Run.Status != "budget_stopped" || rep1.PassedTrials != 0 || rep1.FailedTrials != 1 || rep1.ErrorTrials != 0 || rep1.MissingTrials != 1 || rep1.TotalCostNanoUSD != 1_000_000 {
 		t.Fatalf("unexpected budget-stopped report: %+v", rep1)
+	}
+	snap, err := st.LoadRun(t.Context(), spec.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Trials) != 2 || snap.Trials[0].Status != StatusBudgetExceeded || snap.Trials[1].Status != StatusMissing {
+		t.Fatalf("never-started budget slot must remain missing, got %+v", snap.Trials)
+	}
+	runs, err := st.ListRuns(t.Context())
+	if err != nil || len(runs) != 1 || runs[0].FailedTrials != 1 || runs[0].MissingTrials != 1 || runs[0].ErrorTrials != 0 {
+		t.Fatalf("run index must separate valid budget failure from unstarted slot: runs=%+v err=%v", runs, err)
 	}
 	// Resume with higher budget must re-execute both budget_exceeded trials while preserving cumulative spend.
 	callsBefore := sb.agentCalls

@@ -3,9 +3,21 @@ protocol: openai-chat
 base_url_suffix: /v1
 default_model: gpt-4o
 command:
+  - sh
+  - -ec
+  - |
+      # Task snapshots omit Git metadata. Give all arms the same local baseline.
+      if [ ! -d .git ]; then
+        git init -q
+        git add -A
+        git -c user.name=eval -c user.email=eval@example.invalid commit -qm baseline --allow-empty
+      fi
+      if [ -n "{{OVERLAY_DIR}}" ]; then export PATH="{{OVERLAY_DIR}}/bin:$PATH"; fi
+      exec pi "$@"
   - pi
   - -p
-  - "{{PROMPT}}"
+  - --no-context-files
+  - --no-extensions
   - --provider
   - dfs-eval
   - --model

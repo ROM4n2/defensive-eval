@@ -13,6 +13,8 @@ const (
 	StatusTimeout        = "timeout"
 	StatusBudgetExceeded = "budget_exceeded"
 	StatusCancelled      = "cancelled"
+	StatusGateBlocked    = "gate_blocked"
+	StatusMissing        = "missing"
 )
 
 var (
@@ -52,7 +54,7 @@ func IsPermanent(err error) bool {
 
 func isTerminalStatus(s string) bool {
 	switch s {
-	case StatusPassed, StatusFailed, StatusError, StatusInfraError, StatusTimeout:
+	case StatusPassed, StatusFailed, StatusError, StatusInfraError, StatusTimeout, StatusGateBlocked:
 		return true
 	default:
 		return false

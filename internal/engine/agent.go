@@ -145,6 +145,12 @@ func LoadOverlay(name, dir string) (Overlay, error) {
 	if err != nil {
 		return Overlay{}, Permanent(fmt.Errorf("%w: freeze overlay %q: %v", ErrAgentInvalid, name, err))
 	}
+	// Windows filesystems do not expose the Unix executable bit. This is the
+	// evaluator's packaged CLI entry point and must remain executable in the
+	// Linux trial container regardless of host mode reporting.
+	if _, ok := files["bin/dfs-cli"]; ok {
+		execs["bin/dfs-cli"] = true
+	}
 	if strings.TrimSpace(name) == "" {
 		name = filepath.Base(absDir)
 	}

@@ -542,8 +542,9 @@ SELECT
 	r.id, r.name, r.config_digest, r.max_total_nano_usd, r.status, r.created_at, r.updated_at,
 	COUNT(t.task_id),
 	COALESCE(SUM(CASE WHEN t.status = 'passed' THEN 1 ELSE 0 END), 0),
-	COALESCE(SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END), 0),
-	COALESCE(SUM(CASE WHEN t.status NOT IN ('passed', 'failed') AND t.task_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN t.status IN ('failed', 'timeout', 'budget_exceeded', 'gate_blocked') THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN t.status NOT IN ('passed', 'failed', 'timeout', 'budget_exceeded', 'gate_blocked', 'missing') AND t.task_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN t.status = 'missing' THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(COALESCE(t.cost_nano_usd, 0)), 0),
 	COALESCE(SUM(CASE WHEN t.cost_unknown = 1 THEN 1 ELSE 0 END), 0)
 FROM runs r
@@ -561,7 +562,7 @@ ORDER BY r.created_at DESC`)
 		var cStr, uStr string
 		if err := rows.Scan(
 			&row.Run.ID, &row.Run.Name, &row.Run.ConfigDigest, &maxCap, &row.Run.Status, &cStr, &uStr,
-			&row.TotalTrials, &row.PassedTrials, &row.FailedTrials, &row.ErrorTrials,
+			&row.TotalTrials, &row.PassedTrials, &row.FailedTrials, &row.ErrorTrials, &row.MissingTrials,
 			&row.TotalCostNanoUSD, &row.UnknownCostTrials,
 		); err != nil {
 			return nil, err

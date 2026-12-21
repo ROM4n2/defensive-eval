@@ -37,11 +37,28 @@ func TestSummarizeVariantsMetricsAndOrdering(t *testing.T) {
 	if a.Total != 2 || a.Passed != 1 || a.Failed != 1 || a.Errors != 0 || a.PassRatePct != 50 || a.TotalCostNano != 100 || a.TotalDurationMS != 10 {
 		t.Fatalf("alpha metrics wrong: %+v", a)
 	}
-	if z.Total != 3 || z.Passed != 1 || z.Failed != 1 || z.Errors != 1 || z.PassRatePct != 33 || z.TotalCostNano != 500 || z.TotalDurationMS != 55 {
-		t.Fatalf("zeta metrics wrong (infra_error counts as error, 1/3 floors to 33): %+v", z)
+	if z.Total != 3 || z.Passed != 1 || z.Failed != 1 || z.Errors != 1 || z.PassRatePct != 50 || z.TotalCostNano != 500 || z.TotalDurationMS != 55 {
+		t.Fatalf("zeta metrics wrong (infra_error excluded from valid outcome rate): %+v", z)
 	}
 	if len(SummarizeVariants(store.RunSnapshot{})) != 0 {
 		t.Fatal("empty snapshot must summarize to nothing")
+	}
+}
+
+func TestSummarizeVariantsSeparatesValidFailuresFromInvalidEvidence(t *testing.T) {
+	snap := store.RunSnapshot{Trials: []store.TrialRecord{
+		{Variant: "D", Status: StatusPassed},
+		{Variant: "D", Status: StatusGateBlocked},
+		{Variant: "D", Status: StatusTimeout},
+		{Variant: "D", Status: StatusBudgetExceeded},
+		{Variant: "D", Status: StatusInfraError},
+		{Variant: "D", Status: StatusCancelled},
+		{Variant: "D", Status: "future_status"},
+		{Variant: "D", Status: StatusMissing},
+	}}
+	got := SummarizeVariants(snap)
+	if len(got) != 1 || got[0].Total != 8 || got[0].Passed != 1 || got[0].Failed != 3 || got[0].Errors != 3 || got[0].Missing != 1 || got[0].PassRatePct != 25 {
+		t.Fatalf("summary mixed valid outcomes with invalid evidence: %+v", got)
 	}
 }
 
@@ -79,6 +96,56 @@ func TestCompareOutcomesCostsAndDeterministicPairOrder(t *testing.T) {
 		if fmt.Sprint(pairKeys(Compare(a, b))) != fmt.Sprint(pairKeys(rep)) {
 			t.Fatal("Compare pair order is non-deterministic")
 		}
+	}
+}
+
+func TestCompareExcludesInvalidEvidenceFromPairOutcomes(t *testing.T) {
+	a := store.RunSnapshot{Run: store.RunRecord{ID: "A"}, Trials: []store.TrialRecord{
+		{TaskID: "infra", Variant: "D", Repeat: 1, Status: StatusInfraError},
+		{TaskID: "cancelled", Variant: "D", Repeat: 1, Status: StatusCancelled},
+		{TaskID: "unknown", Variant: "D", Repeat: 1, Status: "future_status"},
+		{TaskID: "missing", Variant: "D", Repeat: 1, Status: StatusMissing},
+	}}
+	b := store.RunSnapshot{Run: store.RunRecord{ID: "B"}, Trials: []store.TrialRecord{
+		{TaskID: "infra", Variant: "D", Repeat: 1, Status: StatusPassed},
+		{TaskID: "cancelled", Variant: "D", Repeat: 1, Status: StatusFailed},
+		{TaskID: "unknown", Variant: "D", Repeat: 1, Status: StatusPassed},
+		{TaskID: "missing", Variant: "D", Repeat: 1, Status: StatusPassed},
+	}}
+	rep := Compare(a, b)
+	if rep.WinsA != 0 || rep.WinsB != 0 || rep.Ties != 0 {
+		t.Fatalf("invalid evidence affected comparison counts: %+v", rep)
+	}
+	if len(rep.Pairs) != 4 {
+		t.Fatalf("want four visible paired cells, got %+v", rep.Pairs)
+	}
+	for _, pair := range rep.Pairs {
+		if pair.Outcome != "excluded" {
+			t.Errorf("invalid pair %s outcome = %q, want excluded", pair.TaskID, pair.Outcome)
+		}
+	}
+}
+
+func TestCompareIncludesGateBudgetAndTimeoutOutcomes(t *testing.T) {
+	a := store.RunSnapshot{Run: store.RunRecord{ID: "A"}, Trials: []store.TrialRecord{
+		{TaskID: "gate", Variant: "D", Repeat: 1, Status: StatusGateBlocked},
+		{TaskID: "timeout", Variant: "D", Repeat: 1, Status: StatusTimeout},
+		{TaskID: "budget", Variant: "D", Repeat: 1, Status: StatusBudgetExceeded},
+	}}
+	b := store.RunSnapshot{Run: store.RunRecord{ID: "B"}, Trials: []store.TrialRecord{
+		{TaskID: "gate", Variant: "D", Repeat: 1, Status: StatusPassed},
+		{TaskID: "timeout", Variant: "D", Repeat: 1, Status: StatusFailed},
+		{TaskID: "budget", Variant: "D", Repeat: 1, Status: StatusGateBlocked},
+	}}
+	rep := Compare(a, b)
+	if rep.WinsA != 0 || rep.WinsB != 1 || rep.Ties != 2 {
+		t.Fatalf("valid terminal outcomes were not compared: %+v", rep)
+	}
+}
+
+func TestGateBlockedIsTerminalStatus(t *testing.T) {
+	if !isTerminalStatus(StatusGateBlocked) {
+		t.Fatalf("%q must remain terminal for resume/settlement", StatusGateBlocked)
 	}
 }
 
